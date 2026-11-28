@@ -59,7 +59,8 @@ func main() {
 		slyb.NewEvalCommand(),
 		slyb.NewRestartCommand(),
 		slyb.NewRemoteCommand(),
-		slyb.NewInstallCommand(slybrowser.Browser),
+		slyb.NewBrowserCommand(slybrowser.Assets),
+		slyb.NewInstallCommand(slybrowser.Browser, slybrowser.Assets),
 	)
 	root.AddCommand(cli.SkillCommand("slyb", slybrowser.Skill))
 	root.AddCommand(cli.PluginCommand(cli.Plugin{

@@ -400,24 +400,33 @@ func NewRemoteCommand() *cobra.Command {
 	return remote
 }
 
-func NewInstallCommand(browser fs.FS) *cobra.Command {
+func NewInstallCommand(browser, assets fs.FS) *cobra.Command {
 	var profile string
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Install the slybrowser extension into the Zen profile; Zen loads it on its next start",
-		Long: "Write the extension to ~/.slyb/browser, point the profile's extensions folder at it with a proxy file, and set\n" +
-			"the three prefs in user.js that let Zen load an unsigned privileged extension. Zen.app is never touched, so\n" +
-			"its signature and its own updates stay intact. Quit Zen before installing.",
+		Short: "Install Slyb, the extension in its profile, the Raycast script commands, the Spotlight launchers and the update agent",
+		Long: "Build /Applications/Slyb.app from the latest Zen release when it is missing or older (`slyb browser update`),\n" +
+			"write the extension to ~/.slyb/browser, point the profile's extensions folder at it with a proxy file, set the\n" +
+			"prefs in user.js that let it load an unsigned privileged extension, and tie the profile to Slyb in profiles.ini.\n" +
+			"Write the Raycast script commands to ~/.slyb/raycast, one launcher app per command to ~/Applications/Slyb for\n" +
+			"Spotlight, and the launch agent no.slytech.slyb.update, which runs `slyb browser update` every six hours.\n" +
+			"An installed Zen.app is never touched. Quit Slyb before installing.",
 		Example:     "slyb install",
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{cli.AnnotationMCP: cli.AccessNone},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			userHome, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			zen := filepath.Join(userHome, "Library", "Application Support", "zen")
+			built, err := PutBrowser(ctx, assets, false)
+			if err != nil {
+				return err
+			}
 			if profile == "" {
-				userHome, err := os.UserHomeDir()
-				if err != nil {
-					return err
-				}
-				profile, err = GetProfile(filepath.Join(userHome, "Library", "Application Support", "zen"))
+				profile, err = GetProfile(zen)
 				if err != nil {
 					return err
 				}
@@ -429,10 +438,27 @@ func NewInstallCommand(browser fs.FS) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := PutBrowserProfile(zen, profile, browserPath); err != nil {
+				return err
+			}
+			installed.Browser = built
+			if installed.Raycast, err = PostRaycast(assets); err != nil {
+				return err
+			}
+			if installed.Spotlight, err = PostLaunchers(assets, installed.Raycast, filepath.Join(userHome, "Applications", browserName)); err != nil {
+				return err
+			}
+			executable, err := cli.Executable()
+			if err != nil {
+				return err
+			}
+			if installed.Agent, err = PutUpdateAgent(ctx, executable); err != nil {
+				return err
+			}
 			return printValue(cmd, installed)
 		},
 	}
-	cmd.Flags().StringVar(&profile, "profile", "", "Zen profile directory, the default profile when empty")
+	cmd.Flags().StringVar(&profile, "profile", "", "Profile directory, the default profile when empty")
 	return cmd
 }
 

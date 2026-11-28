@@ -5,7 +5,7 @@ description: Controls slybrowser, the user's own build of the Zen browser, throu
 
 # slyb
 
-slybrowser is the official Zen app with an unsigned privileged experiment extension, `slybrowser@slytech.no`, in its profile. The extension runs in the parent process, serves a unix socket at `~/.slyb/browser.sock`, and replaces Zen's tab list with cards. Zen.app is never modified, so Zen updates itself and keeps the extension. Output is a table on a terminal and json in a pipe or with `--json`.
+slybrowser is Slyb, `/Applications/Slyb.app` (`no.slytech.slyb`): the official Zen release copied under its own name, owl icon and bundle id, with an unsigned privileged experiment extension, `slybrowser@slytech.no`, in its profile. The extension runs in the parent process, serves a unix socket at `~/.slyb/browser.sock`, and replaces Zen's tab list with cards. Its menus and pages say Slyb. Zen's own updater is turned off in Slyb by policy; `slyb browser update` builds the next one from the latest Zen release, and the launch agent `no.slytech.slyb.update` runs it every six hours. An installed Zen.app is never modified. Output is a table on a terminal and json in a pipe or with `--json`.
 
 ## What the user sees
 
@@ -63,9 +63,18 @@ A workspace is Zen's workspace: it has exactly one profile (its container, named
 | `slyb finding get` / `finding create "<text>"` | facts about the user's sites that every organize reads |
 | `slyb organization get` / `organization update` | the organization rules and the pages kept or dismissed |
 | `slyb remote get` / `remote create` / `remote delete` | remote control: get says whether Zen is available, on which loopback port, and whether an automation session is held; create makes the running Zen available on 127.0.0.1 without a restart and reports the port when it already is; delete ends the held session and stops the agent create started |
+| `slyb browser get` / `browser update [--force]` | the Slyb app: get shows the Zen version it was built from, a staged build and whether it runs; update downloads the latest Zen release when it is newer, checks its sha256 and the Zen team's signature, builds Slyb from it in `~/.slyb/app` and moves it to `/Applications/Slyb.app` only while Slyb is not running |
+| `slyb install` | Slyb itself, the extension in its profile, the Raycast script commands, the Spotlight launchers and the update agent |
 | `slyb apps get\|update`, `slyb sidebar get\|update`, `slyb search`, `slyb eval`, `slyb restart` | top apps, sidebar, search, privileged JavaScript, restart |
 
 The one time Arc and Dia import is a repo recipe, not a command: `just import dia|arc [--plan]`.
+
+## Raycast and Spotlight
+
+`slyb install` writes one set of commands twice: as Raycast script commands in `~/.slyb/raycast`, and as one launcher app per command in `~/Applications/Slyb`, which Spotlight finds by typing Slyb. The commands are Open Tab, Close Tab, Lookup Tab, Switch Workspace, Open Space, Open Group and Organize Tabs. In Raycast each takes its argument inline; without one, and always from Spotlight, it asks in a dialog or shows a list to pick from.
+
+1. Raycast reads the folder only after it is added once by hand: Raycast Settings, Extensions, Script Commands, Add Directories, `~/.slyb/raycast`. A hotkey is bound to a command in the same list. Raycast has no command for either.
+2. A new command is a script in the repo's `raycast/` with its `@raycast.title`; its Spotlight launcher is made from that title on the next `just install`.
 
 ## Driving a page of Zen with an automation tool
 

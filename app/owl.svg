@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2f5c"/>
+      <stop offset="1" stop-color="#12142b"/>
+    </linearGradient>
+    <linearGradient id="feathers" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3e7d3"/>
+      <stop offset="1" stop-color="#d9c3a1"/>
+    </linearGradient>
+    <radialGradient id="iris" cx="0.5" cy="0.45" r="0.55">
+      <stop offset="0" stop-color="#ffd35a"/>
+      <stop offset="1" stop-color="#f08a1d"/>
+    </radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#night)"/>
+  <path d="M276 330 C276 250 300 214 322 196 C356 250 420 286 512 286 C604 286 668 250 702 196 C724 214 748 250 748 330 L748 560 C748 700 648 800 512 800 C376 800 276 700 276 560 Z" fill="url(#feathers)"/>
+  <path d="M512 430 C470 372 400 356 340 384 C300 404 276 444 276 492 L276 330 C276 250 300 214 322 196 C356 250 420 286 512 286 C604 286 668 250 702 196 C724 214 748 250 748 330 L748 492 C748 444 724 404 684 384 C624 356 554 372 512 430 Z" fill="#8a6a4a"/>
+  <circle cx="400" cy="484" r="118" fill="#fffaf0"/>
+  <circle cx="624" cy="484" r="118" fill="#fffaf0"/>
+  <circle cx="400" cy="484" r="82" fill="url(#iris)"/>
+  <circle cx="624" cy="484" r="82" fill="url(#iris)"/>
+  <circle cx="400" cy="484" r="46" fill="#14152b"/>
+  <circle cx="624" cy="484" r="46" fill="#14152b"/>
+  <circle cx="418" cy="464" r="15" fill="#ffffff"/>
+  <circle cx="642" cy="464" r="15" fill="#ffffff"/>
+  <path d="M512 548 L556 600 Q512 668 468 600 Z" fill="#f08a1d"/>
+  <g fill="none" stroke="#b99a72" stroke-width="14" stroke-linecap="round">
+    <path d="M432 690 q24 26 48 0"/>
+    <path d="M544 690 q24 26 48 0"/>
+    <path d="M488 738 q24 26 48 0"/>
+  </g>
+</svg>

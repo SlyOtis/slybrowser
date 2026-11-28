@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/d5/tengo/v2 v2.17.0
+	github.com/go-faster/city v1.0.1
 	github.com/google/uuid v1.6.0
 	github.com/nimling/nimbody v1.34.0
 	github.com/nimling/nimflow v0.0.9

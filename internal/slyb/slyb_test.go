@@ -14,6 +14,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/nimling/nimbody/cli"
+	slybrowser "github.com/slyotis/slybrowser"
 )
 
 func TestNormalURL(t *testing.T) {
@@ -718,5 +719,118 @@ func TestActionImport(t *testing.T) {
 	timed, err := PostTrigger(t.Context(), TriggerCall{Trigger: TriggerInterval})
 	if err != nil || len(timed.Runs) != 0 {
 		t.Fatalf("a title item never runs on the interval: %+v, %v", timed, err)
+	}
+}
+
+func TestInstallHash(t *testing.T) {
+	if got := installHash("/Applications/Zen.app"); got != "6ED35B3CA1B5D3AF" {
+		t.Fatalf("installHash = %s", got)
+	}
+}
+
+func TestPutBrowserProfile(t *testing.T) {
+	zen := t.TempDir()
+	ini := "[General]\nStartWithLastProfile=1\n\n[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/a.Default\n\n[Install6ED35B3CA1B5D3AF]\nDefault=Profiles/a.Default\nLocked=1\n\n"
+	if err := os.WriteFile(filepath.Join(zen, "profiles.ini"), []byte(ini), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := PutBrowserProfile(zen, filepath.Join(zen, "Profiles", "a.Default"), browserPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hash := installHash(browserPath)
+	profiles, _ := os.ReadFile(filepath.Join(zen, "profiles.ini"))
+	want := ini + "[Install" + hash + "]\nDefault=Profiles/a.Default\nLocked=1\n\n"
+	if string(profiles) != want {
+		t.Fatalf("profiles.ini = %q, want %q", profiles, want)
+	}
+	installs, _ := os.ReadFile(filepath.Join(zen, "installs.ini"))
+	if string(installs) != "["+hash+"]\nDefault=Profiles/a.Default\nLocked=1\n\n" {
+		t.Fatalf("installs.ini = %q", installs)
+	}
+	found, err := GetProfile(zen)
+	if err != nil || found != filepath.Join(zen, "Profiles", "a.Default") {
+		t.Fatalf("GetProfile = %q, %v", found, err)
+	}
+}
+
+func TestPostRaycastAndLaunchers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	raycast, err := PostRaycast(slybrowser.Assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"slyb-open-tab.sh", "slyb-close-tab.sh", "slyb-lookup-tab.sh", "slyb-workspace.sh", "slyb-space.sh", "slyb-group.sh", "slyb-organize.sh"} {
+		info, err := os.Stat(filepath.Join(raycast, name))
+		if err != nil || info.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("%s is not an executable script: %v", name, err)
+		}
+	}
+	for _, name := range []string{"lib/slyb.sh", "slyb.png"} {
+		if _, err := os.Stat(filepath.Join(raycast, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(home, "Applications", browserName)
+	launchers, err := PostLaunchers(slybrowser.Assets, raycast, root)
+	if err != nil || len(launchers) != 7 {
+		t.Fatalf("launchers = %v, %v", launchers, err)
+	}
+	bundle := filepath.Join(root, "Slyb Open Tab.app")
+	run, err := os.ReadFile(filepath.Join(bundle, "Contents", "MacOS", "run"))
+	if err != nil || string(run) != "#!/bin/bash\nSLYB_LAUNCHER=1 exec \""+filepath.Join(raycast, "slyb-open-tab.sh")+"\"\n" {
+		t.Fatalf("run = %q, %v", run, err)
+	}
+	plist, _ := os.ReadFile(filepath.Join(bundle, "Contents", "Info.plist"))
+	if !strings.Contains(string(plist), "<string>no.slytech.slyb.slyb-open-tab</string>") || !strings.Contains(string(plist), "<string>Slyb Open Tab</string>") {
+		t.Fatalf("Info.plist = %s", plist)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "Contents", "Resources", "slyb.icns")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBrowserCommands(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	command := NewBrowserCommand(slybrowser.Assets)
+	for name, want := range map[string]string{"get": "read", "update": cli.AccessNone} {
+		leaf, _, err := command.Find([]string{name})
+		if err != nil || cli.Access(leaf) != want {
+			t.Fatalf("browser %s access = %q, want %q (%v)", name, cli.Access(leaf), want, err)
+		}
+	}
+	update, _, _ := command.Find([]string{"update"})
+	if update.Flags().Lookup("force") == nil {
+		t.Fatal("browser update has no --force")
+	}
+	var out strings.Builder
+	command.SetArgs([]string{"get", "--json"})
+	AddFlags(command)
+	command.SetOut(&out)
+	command.SetErr(io.Discard)
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"name": "Slyb"`, `"path": "/Applications/Slyb.app"`, `"bundle": "no.slytech.slyb"`, `"staged": ""`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("browser get printed %s, want %s", out.String(), want)
+		}
+	}
+	command = NewBrowserCommand(slybrowser.Assets)
+	command.SetArgs([]string{"update", "extra"})
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	if cli.ExitCode(command.Execute()) == cli.ExitOK {
+		t.Fatal("update takes no argument")
+	}
+}
+
+func TestBrandText(t *testing.T) {
+	got := brandText("-brand-short-name = Zen\n-brand-full-name = Zen Browser\n-vendor-short-name = Zen OSS Team\nbrandFullName=Zen Browser\n")
+	want := "-brand-short-name = Slyb\n-brand-full-name = Slyb\n-vendor-short-name = Zen OSS Team\nbrandFullName=Slyb\n"
+	if got != want {
+		t.Fatalf("brandText = %q, want %q", got, want)
 	}
 }

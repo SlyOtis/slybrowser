@@ -46,17 +46,21 @@ var prefs = []string{
 }
 
 type Installed struct {
-	Profile   string `json:"profile"`
-	Extension string `json:"extension"`
-	Socket    string `json:"socket"`
-	Claude    string `json:"claude"`
-	Rules     string `json:"rules"`
+	Profile   string   `json:"profile"`
+	Extension string   `json:"extension"`
+	Socket    string   `json:"socket"`
+	Claude    string   `json:"claude"`
+	Rules     string   `json:"rules"`
+	Browser   Browser  `json:"browser"`
+	Raycast   string   `json:"raycast"`
+	Spotlight []string `json:"spotlight"`
+	Agent     string   `json:"agent"`
 }
 
 func GetProfile(zen string) (string, error) {
 	ini, err := os.Open(filepath.Join(zen, "profiles.ini"))
 	if err != nil {
-		return "", cli.Rejected("no Zen profile under "+zen, "start Zen once so it creates its profile, quit it, then run `slyb install` again")
+		return "", cli.Rejected("no Zen profile under "+zen, "start Slyb once so it creates its profile, quit it, then run `slyb install` again")
 	}
 	defer ini.Close()
 	var installDefault, profileDefault, path string

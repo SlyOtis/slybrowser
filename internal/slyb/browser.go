@@ -1,0 +1,656 @@
+package slyb
+
+import (
+	"archive/zip"
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf16"
+
+	"github.com/go-faster/city"
+	"github.com/nimling/nimbody/cli"
+	"github.com/spf13/cobra"
+)
+
+const browserName = "Slyb"
+
+const browserBundle = "no.slytech.slyb"
+
+const browserPath = "/Applications/Slyb.app"
+
+const updateAgent = "no.slytech.slyb.update"
+
+const zenTeam = "9V5K9TP787"
+
+const zenRelease = "https://api.github.com/repos/zen-browser/desktop/releases/latest"
+
+const zenAsset = "zen.macos-universal.dmg"
+
+const registerTool = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+type Browser struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Bundle  string `json:"bundle"`
+	Version string `json:"version"`
+	Staged  string `json:"staged"`
+	Latest  string `json:"latest,omitempty"`
+	Running bool   `json:"running"`
+}
+
+type zenBuild struct {
+	Tag    string `json:"tag_name"`
+	Assets []struct {
+		Name   string `json:"name"`
+		Digest string `json:"digest"`
+		URL    string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func stagedPath() (string, error) {
+	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "app", browserName+".app"), nil
+}
+
+func bundleVersion(bundle string) string {
+	out, err := exec.Command("plutil", "-extract", "CFBundleShortVersionString", "raw", filepath.Join(bundle, "Contents", "Info.plist")).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func browserRunning() bool {
+	return exec.Command("pgrep", "-f", browserPath+"/Contents/MacOS/").Run() == nil
+}
+
+func GetBrowser() (Browser, error) {
+	staged, err := stagedPath()
+	if err != nil {
+		return Browser{}, err
+	}
+	return Browser{
+		Name:    browserName,
+		Path:    browserPath,
+		Bundle:  browserBundle,
+		Version: bundleVersion(browserPath),
+		Staged:  bundleVersion(staged),
+		Running: browserRunning(),
+	}, nil
+}
+
+func getZenBuild(ctx context.Context) (zenBuild, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, zenRelease, nil)
+	if err != nil {
+		return zenBuild{}, err
+	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("User-Agent", "slyb")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return zenBuild{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return zenBuild{}, fmt.Errorf("the Zen release list answered %s", response.Status)
+	}
+	var build zenBuild
+	if err := json.NewDecoder(response.Body).Decode(&build); err != nil {
+		return zenBuild{}, err
+	}
+	if build.Tag == "" {
+		return zenBuild{}, fmt.Errorf("the Zen release list names no release")
+	}
+	return build, nil
+}
+
+func fileDigest(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func getZenImage(ctx context.Context, build zenBuild) (string, error) {
+	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	var url, digest string
+	for _, asset := range build.Assets {
+		if asset.Name == zenAsset {
+			url, digest = asset.URL, asset.Digest
+		}
+	}
+	if url == "" {
+		return "", fmt.Errorf("Zen %s has no %s", build.Tag, zenAsset)
+	}
+	if !strings.HasPrefix(digest, "sha256:") {
+		return "", cli.Refused("Zen "+build.Tag+" publishes no sha256 for "+zenAsset+", so the download cannot be checked", "")
+	}
+	cache := filepath.Join(home, "cache", "zen")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		return "", err
+	}
+	image := filepath.Join(cache, build.Tag+".dmg")
+	if found, err := fileDigest(image); err == nil && found == digest {
+		return image, nil
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("User-Agent", "slyb")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("the download of Zen %s answered %s", build.Tag, response.Status)
+	}
+	part := image + ".part"
+	file, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(file, response.Body)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	found, err := fileDigest(part)
+	if err != nil {
+		return "", err
+	}
+	if found != digest {
+		return "", cli.Refused("the download of Zen "+build.Tag+" has "+found+", the release names "+digest, "")
+	}
+	return image, os.Rename(part, image)
+}
+
+func tool(ctx context.Context, name string, args ...string) error {
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %s", name, strings.Join(args, " "), strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
+	mount := filepath.Join(filepath.Dir(image), "mount")
+	if err := os.MkdirAll(mount, 0o700); err != nil {
+		return err
+	}
+	if err := tool(ctx, "hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, image); err != nil {
+		return err
+	}
+	defer exec.Command("hdiutil", "detach", mount, "-force").Run()
+	bundles, err := filepath.Glob(filepath.Join(mount, "*.app"))
+	if err != nil {
+		return err
+	}
+	if len(bundles) != 1 {
+		return fmt.Errorf("%s holds %d apps, one expected", image, len(bundles))
+	}
+	source := bundles[0]
+	if err := os.RemoveAll(staged); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
+		return err
+	}
+	if err := tool(ctx, "ditto", source, staged); err != nil {
+		return err
+	}
+	if err := tool(ctx, "xattr", "-cr", staged); err != nil {
+		return err
+	}
+	if err := tool(ctx, "codesign", "--verify", "--deep", "--strict", staged); err != nil {
+		os.RemoveAll(staged)
+		return cli.Refused("the Zen in "+image+" does not carry a valid signature", err.Error())
+	}
+	signed, err := exec.CommandContext(ctx, "codesign", "-dv", staged).CombinedOutput()
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(string(signed), "TeamIdentifier="+zenTeam+"\n") {
+		os.RemoveAll(staged)
+		return cli.Refused("the Zen in "+image+" is not signed by the Zen team "+zenTeam, "")
+	}
+	plist := filepath.Join(staged, "Contents", "Info.plist")
+	icon, err := exec.CommandContext(ctx, "plutil", "-extract", "CFBundleIconFile", "raw", plist).Output()
+	if err != nil {
+		return err
+	}
+	for key, value := range map[string]string{
+		"CFBundleName":          browserName,
+		"CFBundleDisplayName":   browserName,
+		"CFBundleIdentifier":    browserBundle,
+		"CFBundleGetInfoString": browserName + " " + bundleVersion(staged),
+	} {
+		if err := tool(ctx, "plutil", "-replace", key, "-string", value, plist); err != nil {
+			return err
+		}
+	}
+	resources := filepath.Join(staged, "Contents", "Resources")
+	icns, err := fs.ReadFile(assets, "app/slyb.icns")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(resources, strings.TrimSpace(string(icon))), icns, 0o644); err != nil {
+		return err
+	}
+	policies, err := fs.ReadFile(assets, "app/policies.json")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(resources, "distribution"), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(resources, "distribution", "policies.json"), policies, 0o644); err != nil {
+		return err
+	}
+	if err := putBrand(filepath.Join(resources, "browser", "omni.ja")); err != nil {
+		return err
+	}
+	entitlements, err := fs.ReadFile(assets, "app/entitlements.plist")
+	if err != nil {
+		return err
+	}
+	granted := filepath.Join(filepath.Dir(staged), "entitlements.plist")
+	if err := os.WriteFile(granted, entitlements, 0o600); err != nil {
+		return err
+	}
+	if err := tool(ctx, "codesign", "--force", "--sign", "-", "--options", "runtime", "--entitlements", granted, staged); err != nil {
+		return err
+	}
+	return tool(ctx, "codesign", "--verify", "--deep", "--strict", staged)
+}
+
+func brandText(text string) string {
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if strings.Contains(strings.ToLower(line), "brand") {
+			lines[index] = strings.ReplaceAll(strings.ReplaceAll(line, "Zen Browser", browserName), "Zen", browserName)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func putBrand(archive string) error {
+	reader, err := zip.OpenReader(archive)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	branded := archive + ".part"
+	out, err := os.OpenFile(branded, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	writer := zip.NewWriter(out)
+	changed := 0
+	for _, file := range reader.File {
+		base := path.Base(file.Name)
+		if (base != "brand.ftl" && base != "brand.properties") || path.Base(path.Dir(file.Name)) != "branding" {
+			if err := writer.Copy(file); err != nil {
+				return err
+			}
+			continue
+		}
+		content, err := file.Open()
+		if err != nil {
+			return err
+		}
+		raw, err := io.ReadAll(content)
+		content.Close()
+		if err != nil {
+			return err
+		}
+		entry, err := writer.CreateHeader(&zip.FileHeader{Name: file.Name, Method: zip.Store, Modified: file.Modified})
+		if err != nil {
+			return err
+		}
+		if _, err := entry.Write([]byte(brandText(string(raw)))); err != nil {
+			return err
+		}
+		changed++
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	if changed == 0 {
+		return fmt.Errorf("%s holds no brand file", archive)
+	}
+	return os.Rename(branded, archive)
+}
+
+func PutBrowser(ctx context.Context, assets fs.FS, force bool) (Browser, error) {
+	browser, err := GetBrowser()
+	if err != nil {
+		return Browser{}, err
+	}
+	staged, err := stagedPath()
+	if err != nil {
+		return Browser{}, err
+	}
+	if browser.Staged == "" || force {
+		finish := step("release", "Read the latest Zen release")
+		build, err := getZenBuild(ctx)
+		finish(err)
+		if err != nil {
+			return Browser{}, err
+		}
+		browser.Latest = build.Tag
+		if force || build.Tag != browser.Version {
+			finish = step("download", "Download and check Zen "+build.Tag)
+			image, err := getZenImage(ctx, build)
+			finish(err)
+			if err != nil {
+				return Browser{}, err
+			}
+			finish = step("build", "Build "+browserName+" from Zen "+build.Tag)
+			err = postStaged(ctx, assets, image, staged)
+			finish(err)
+			if err != nil {
+				return Browser{}, err
+			}
+			browser.Staged = bundleVersion(staged)
+		}
+	}
+	if browser.Staged != "" && !browser.Running {
+		if err := os.RemoveAll(browserPath); err != nil {
+			return Browser{}, err
+		}
+		if err := os.Rename(staged, browserPath); err != nil {
+			return Browser{}, err
+		}
+		if err := tool(ctx, registerTool, "-f", browserPath); err != nil {
+			return Browser{}, err
+		}
+		browser.Version, browser.Staged = browser.Staged, ""
+	}
+	return browser, nil
+}
+
+func installHash(bundle string) string {
+	units := utf16.Encode([]rune(filepath.Join(bundle, "Contents", "MacOS")))
+	raw := make([]byte, 0, len(units)*2)
+	for _, unit := range units {
+		raw = append(raw, byte(unit), byte(unit>>8))
+	}
+	return fmt.Sprintf("%016X", city.CH64(raw))
+}
+
+func putSection(path, section string, lines []string) error {
+	file, err := os.Open(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var kept []string
+	if err == nil {
+		scanner := bufio.NewScanner(file)
+		skipping := false
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(strings.TrimSpace(line), "[") {
+				skipping = strings.TrimSpace(line) == section
+			}
+			if !skipping {
+				kept = append(kept, line)
+			}
+		}
+		file.Close()
+		if err := scanner.Err(); err != nil {
+			return err
+		}
+	}
+	for len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
+		kept = kept[:len(kept)-1]
+	}
+	if len(kept) > 0 {
+		kept = append(kept, "")
+	}
+	kept = append(kept, section)
+	kept = append(kept, lines...)
+	return os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n\n"), 0o644)
+}
+
+func PutBrowserProfile(zen, profile, bundle string) error {
+	chosen := profile
+	if relative, err := filepath.Rel(zen, profile); err == nil && !strings.HasPrefix(relative, "..") {
+		chosen = relative
+	}
+	hash := installHash(bundle)
+	lines := []string{"Default=" + chosen, "Locked=1"}
+	if err := putSection(filepath.Join(zen, "profiles.ini"), "[Install"+hash+"]", lines); err != nil {
+		return err
+	}
+	return putSection(filepath.Join(zen, "installs.ini"), "["+hash+"]", lines)
+}
+
+func PostRaycast(assets fs.FS) (string, error) {
+	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	root := filepath.Join(home, "raycast")
+	if err := os.RemoveAll(root); err != nil {
+		return "", err
+	}
+	err = fs.WalkDir(assets, "raycast", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		content, err := fs.ReadFile(assets, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(root, strings.TrimPrefix(path, "raycast/"))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if strings.HasSuffix(path, ".sh") {
+			mode = 0o700
+		}
+		return os.WriteFile(target, content, mode)
+	})
+	return root, err
+}
+
+const launcherPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>%[1]s</string>
+	<key>CFBundleDisplayName</key>
+	<string>%[1]s</string>
+	<key>CFBundleIdentifier</key>
+	<string>%[2]s</string>
+	<key>CFBundleExecutable</key>
+	<string>run</string>
+	<key>CFBundleIconFile</key>
+	<string>slyb</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>%[3]s</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>
+`
+
+func PostLaunchers(assets fs.FS, raycast, root string) ([]string, error) {
+	icns, err := fs.ReadFile(assets, "app/slyb.icns")
+	if err != nil {
+		return nil, err
+	}
+	scripts, err := fs.Glob(assets, "raycast/*.sh")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(root); err != nil {
+		return nil, err
+	}
+	launchers := []string{}
+	for _, script := range scripts {
+		content, err := fs.ReadFile(assets, script)
+		if err != nil {
+			return nil, err
+		}
+		title := ""
+		for _, line := range strings.Split(string(content), "\n") {
+			if rest, found := strings.CutPrefix(line, "# @raycast.title "); found {
+				title = strings.TrimSpace(rest)
+			}
+		}
+		if title == "" {
+			return nil, fmt.Errorf("%s has no @raycast.title", script)
+		}
+		slug := strings.TrimSuffix(filepath.Base(script), ".sh")
+		name := browserName + " " + title
+		bundle := filepath.Join(root, name+".app")
+		if err := os.MkdirAll(filepath.Join(bundle, "Contents", "MacOS"), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Join(bundle, "Contents", "Resources"), 0o755); err != nil {
+			return nil, err
+		}
+		plist := fmt.Sprintf(launcherPlist, name, browserBundle+"."+slug, GetVersion())
+		if err := os.WriteFile(filepath.Join(bundle, "Contents", "Info.plist"), []byte(plist), 0o644); err != nil {
+			return nil, err
+		}
+		run := "#!/bin/bash\nSLYB_LAUNCHER=1 exec \"" + filepath.Join(raycast, filepath.Base(script)) + "\"\n"
+		if err := os.WriteFile(filepath.Join(bundle, "Contents", "MacOS", "run"), []byte(run), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(bundle, "Contents", "Resources", "slyb.icns"), icns, 0o644); err != nil {
+			return nil, err
+		}
+		launchers = append(launchers, bundle)
+	}
+	return launchers, nil
+}
+
+const agentPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>%[1]s</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>%[2]s</string>
+		<string>browser</string>
+		<string>update</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>21600</integer>
+	<key>StandardOutPath</key>
+	<string>%[3]s</string>
+	<key>StandardErrorPath</key>
+	<string>%[3]s</string>
+</dict>
+</plist>
+`
+
+func PutUpdateAgent(ctx context.Context, executable string) (string, error) {
+	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	agents := filepath.Join(userHome, "Library", "LaunchAgents")
+	if err := os.MkdirAll(agents, 0o755); err != nil {
+		return "", err
+	}
+	path := filepath.Join(agents, updateAgent+".plist")
+	plist := fmt.Sprintf(agentPlist, updateAgent, executable, filepath.Join(home, "update.log"))
+	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
+		return "", err
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	exec.CommandContext(ctx, "launchctl", "bootout", domain+"/"+updateAgent).Run()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = tool(ctx, "launchctl", "bootstrap", domain, path)
+		if err == nil || time.Now().After(deadline) {
+			return path, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func NewBrowserCommand(assets fs.FS) *cobra.Command {
+	browser := &cobra.Command{Use: "browser", Short: "The Slyb app: the official Zen release under its own name, icon and bundle id"}
+
+	get := &cobra.Command{
+		Use:         "get",
+		Short:       "Show the Slyb app, the Zen version it was built from, a staged build and whether it runs",
+		Example:     "slyb browser get",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{cli.AnnotationMCP: "read"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			found, err := GetBrowser()
+			if err != nil {
+				return err
+			}
+			return printValue(cmd, found)
+		},
+	}
+
+	var force bool
+	update := &cobra.Command{
+		Use:   "update",
+		Short: "Build Slyb from the latest Zen release when it is newer, and put it in place when Slyb is not running",
+		Long: "Read the latest Zen release, download its disk image, check it against the published sha256 and the Zen\n" +
+			"team's signature, copy it under the Slyb name, icon, bundle id and brand strings with Zen's own updater turned off, and\n" +
+			"sign the copy for this machine. The build is staged in ~/.slyb/app and moved to /Applications/Slyb.app\n" +
+			"only while Slyb is not running; a staged build moves in on the next run that finds it closed.",
+		Example:     "slyb browser update\nslyb browser update --force",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{cli.AnnotationMCP: cli.AccessNone},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			updated, err := PutBrowser(cmd.Context(), assets, force)
+			if err != nil {
+				return err
+			}
+			return printValue(cmd, updated)
+		},
+	}
+	update.Flags().BoolVar(&force, "force", false, "Build again even when Slyb already is the latest Zen release")
+
+	browser.AddCommand(get, update)
+	return browser
+}
