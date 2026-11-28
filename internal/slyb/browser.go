@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -37,6 +38,8 @@ const zenTeam = "9V5K9TP787"
 const zenRelease = "https://api.github.com/repos/zen-browser/desktop/releases/latest"
 
 const zenAsset = "zen.macos-universal.dmg"
+
+const brandImages = "chrome/browser/content/branding/"
 
 const registerTool = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -200,6 +203,51 @@ func tool(ctx context.Context, name string, args ...string) error {
 	return nil
 }
 
+const signIdentity = "slyb code signing"
+
+const identityRequest = `[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = ` + signIdentity + `
+[ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+`
+
+func putIdentity(ctx context.Context) error {
+	found, err := exec.CommandContext(ctx, "security", "find-identity", "-p", "codesigning").Output()
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(found), `"`+signIdentity+`"`) {
+		return nil
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp("", "slyb-identity")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	request := filepath.Join(work, "request.cnf")
+	if err := os.WriteFile(request, []byte(identityRequest), 0o600); err != nil {
+		return err
+	}
+	key, certificate, bundle := filepath.Join(work, "key.pem"), filepath.Join(work, "cert.pem"), filepath.Join(work, "identity.p12")
+	if err := tool(ctx, "/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", certificate, "-days", "3650", "-config", request); err != nil {
+		return err
+	}
+	if err := tool(ctx, "/usr/bin/openssl", "pkcs12", "-export", "-inkey", key, "-in", certificate, "-name", signIdentity, "-out", bundle, "-passout", "pass:"+signIdentity); err != nil {
+		return err
+	}
+	return tool(ctx, "security", "import", bundle, "-k", filepath.Join(userHome, "Library", "Keychains", "login.keychain-db"), "-P", signIdentity, "-T", "/usr/bin/codesign")
+}
+
 func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	mount := filepath.Join(filepath.Dir(image), "mount")
 	if err := os.MkdirAll(mount, 0o700); err != nil {
@@ -274,7 +322,7 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	if err := os.WriteFile(filepath.Join(resources, "distribution", "policies.json"), policies, 0o644); err != nil {
 		return err
 	}
-	if err := putBrand(filepath.Join(resources, "browser", "omni.ja")); err != nil {
+	if err := putBrand(filepath.Join(resources, "browser", "omni.ja"), assets); err != nil {
 		return err
 	}
 	entitlements, err := fs.ReadFile(assets, "app/entitlements.plist")
@@ -285,23 +333,28 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	if err := os.WriteFile(granted, entitlements, 0o600); err != nil {
 		return err
 	}
-	if err := tool(ctx, "codesign", "--force", "--sign", "-", "--options", "runtime", "--entitlements", granted, staged); err != nil {
+	if err := putIdentity(ctx); err != nil {
+		return err
+	}
+	if err := tool(ctx, "codesign", "--force", "--sign", signIdentity, "--options", "runtime", "--entitlements", granted, staged); err != nil {
 		return err
 	}
 	return tool(ctx, "codesign", "--verify", "--deep", "--strict", staged)
 }
 
+var brandWord = regexp.MustCompile(`\bZen( Browser)?\b`)
+
 func brandText(text string) string {
 	lines := strings.Split(text, "\n")
 	for index, line := range lines {
-		if strings.Contains(strings.ToLower(line), "brand") {
-			lines[index] = strings.ReplaceAll(strings.ReplaceAll(line, "Zen Browser", browserName), "Zen", browserName)
+		if !strings.Contains(strings.ToLower(line), "vendor") {
+			lines[index] = brandWord.ReplaceAllString(line, browserName)
 		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-func putBrand(archive string) error {
+func putBrand(archive string, assets fs.FS) error {
 	reader, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
@@ -314,38 +367,51 @@ func putBrand(archive string) error {
 	}
 	defer out.Close()
 	writer := zip.NewWriter(out)
-	changed := 0
+	texts, images := 0, 0
 	for _, file := range reader.File {
-		base := path.Base(file.Name)
-		if (base != "brand.ftl" && base != "brand.properties") || path.Base(path.Dir(file.Name)) != "branding" {
+		var content []byte
+		locale := strings.HasPrefix(file.Name, "localization/") || strings.Contains(file.Name, "/locale/")
+		switch {
+		case strings.HasPrefix(file.Name, brandImages):
+			image, err := fs.ReadFile(assets, "app/branding/"+strings.TrimPrefix(file.Name, brandImages))
+			if err == nil {
+				content = image
+				images++
+			}
+		case locale && (path.Ext(file.Name) == ".ftl" || path.Ext(file.Name) == ".properties"):
+			source, err := file.Open()
+			if err != nil {
+				return err
+			}
+			raw, err := io.ReadAll(source)
+			source.Close()
+			if err != nil {
+				return err
+			}
+			if text := brandText(string(raw)); text != string(raw) {
+				content = []byte(text)
+				texts++
+			}
+		}
+		if content == nil {
 			if err := writer.Copy(file); err != nil {
 				return err
 			}
 			continue
 		}
-		content, err := file.Open()
-		if err != nil {
-			return err
-		}
-		raw, err := io.ReadAll(content)
-		content.Close()
-		if err != nil {
-			return err
-		}
 		entry, err := writer.CreateHeader(&zip.FileHeader{Name: file.Name, Method: zip.Store, Modified: file.Modified})
 		if err != nil {
 			return err
 		}
-		if _, err := entry.Write([]byte(brandText(string(raw)))); err != nil {
+		if _, err := entry.Write(content); err != nil {
 			return err
 		}
-		changed++
 	}
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	if changed == 0 {
-		return fmt.Errorf("%s holds no brand file", archive)
+	if texts == 0 || images == 0 {
+		return fmt.Errorf("%s gave %d brand texts and %d brand images, both expected", archive, texts, images)
 	}
 	return os.Rename(branded, archive)
 }
@@ -376,6 +442,9 @@ func PutBrowser(ctx context.Context, assets fs.FS, force bool) (Browser, error) 
 			}
 			finish = step("build", "Build "+browserName+" from Zen "+build.Tag)
 			err = postStaged(ctx, assets, image, staged)
+			if err != nil {
+				os.RemoveAll(staged)
+			}
 			finish(err)
 			if err != nil {
 				return Browser{}, err
@@ -639,7 +708,7 @@ func NewBrowserCommand(assets fs.FS) *cobra.Command {
 		Short: "Build Slyb from the latest Zen release when it is newer, and put it in place when Slyb is not running",
 		Long: "Read the latest Zen release, download its disk image, check it against the published sha256 and the Zen\n" +
 			"team's signature, copy it under the Slyb name, icon, bundle id and brand strings with Zen's own updater turned off, and\n" +
-			"sign the copy for this machine. The build is staged in ~/.slyb/app and moved to /Applications/Slyb.app\n" +
+			"sign the copy with the self-signed identity \"slyb code signing\", made once in the login keychain so macOS permissions survive a rebuild. The build is staged in ~/.slyb/app and moved to /Applications/Slyb.app\n" +
 			"only while Slyb is not running; a staged build moves in on the next run that finds it closed.",
 		Example:     "slyb browser update\nslyb browser update --force",
 		Args:        cobra.NoArgs,

@@ -5,7 +5,7 @@ description: Controls slybrowser, the user's own build of the Zen browser, throu
 
 # slyb
 
-slybrowser is Slyb, `/Applications/Slyb.app` (`no.slytech.slyb`): the official Zen release copied under its own name, owl icon and bundle id, with an unsigned privileged experiment extension, `slybrowser@slytech.no`, in its profile. The extension runs in the parent process, serves a unix socket at `~/.slyb/browser.sock`, and replaces Zen's tab list with cards. Its menus and pages say Slyb. Zen's own updater is turned off in Slyb by policy; `slyb browser update` builds the next one from the latest Zen release, and the launch agent `no.slytech.slyb.update` runs it every six hours. An installed Zen.app is never modified. Output is a table on a terminal and json in a pipe or with `--json`.
+slybrowser is Slyb, `/Applications/Slyb.app` (`no.slytech.slyb`): the official Zen release copied under its own name, owl icon and bundle id, with an unsigned privileged experiment extension, `slybrowser@slytech.no`, in its profile. The extension runs in the parent process, serves a unix socket at `~/.slyb/browser.sock`, and replaces Zen's tab list with cards. Its menus, pages and logos say Slyb. It is signed with the self-signed identity `slyb code signing`, made once in the login keychain, so a macOS permission granted to Slyb, such as screen recording for `slyb theme sample`, survives the next build. Zen's own updater is turned off in Slyb by policy; `slyb browser update` builds the next one from the latest Zen release, and the launch agent `no.slytech.slyb.update` runs it every six hours. An installed Zen.app is never modified. Output is a table on a terminal and json in a pipe or with `--json`.
 
 ## What the user sees
 

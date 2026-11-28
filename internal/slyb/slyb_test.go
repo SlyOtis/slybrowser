@@ -828,9 +828,58 @@ func TestBrowserCommands(t *testing.T) {
 }
 
 func TestBrandText(t *testing.T) {
-	got := brandText("-brand-short-name = Zen\n-brand-full-name = Zen Browser\n-vendor-short-name = Zen OSS Team\nbrandFullName=Zen Browser\n")
-	want := "-brand-short-name = Slyb\n-brand-full-name = Slyb\n-vendor-short-name = Zen OSS Team\nbrandFullName=Slyb\n"
+	got := brandText("-brand-short-name = Zen\n-brand-full-name = Zen Browser\n-vendor-short-name = Zen OSS Team\nzen-mods-title = Zen Mods\nzen-url = https://zen-browser.app\n")
+	want := "-brand-short-name = Slyb\n-brand-full-name = Slyb\n-vendor-short-name = Zen OSS Team\nzen-mods-title = Slyb Mods\nzen-url = https://zen-browser.app\n"
 	if got != want {
 		t.Fatalf("brandText = %q, want %q", got, want)
+	}
+}
+
+func TestPalette(t *testing.T) {
+	spec := `{"title":"Go to","rows":[` +
+		`{"id":"t1","title":"Example Domain","subtitle":"example.com","section":"Open tabs"},` +
+		`{"id":"t2","title":"Pull requests","subtitle":"github.com/acme","section":"Open tabs"},` +
+		`{"id":"g1","title":"Design references","section":"Groups"}],` +
+		`"actions":[{"id":"open","label":"Open","key":"return"},{"id":"close","label":"Close tab","key":"cmd+delete"}],` +
+		`"typed":{"id":"typed","title":"Open %@"}}`
+	cases := []struct {
+		script, id, action, query string
+		exit                      int
+	}{
+		{"return", "t1", "open", "", 0},
+		{"down,down,return", "g1", "open", "", 0},
+		{"down,up,up,return", "t1", "open", "", 0},
+		{"cmd+2", "t2", "open", "", 0},
+		{"type:des,return", "g1", "open", "des", 0},
+		{"type:github,return", "t2", "open", "github", 0},
+		{"type:pull,cmd+delete", "t2", "close", "pull", 0},
+		{"type:xyzzy,return", "typed", "open", "xyzzy", 0},
+		{"type:des,down,return", "typed", "open", "des", 0},
+		{"esc", "", "", "", 1},
+	}
+	for _, test := range cases {
+		command := exec.Command(filepath.Join("..", "..", "raycast", "bin", "slyb-palette"))
+		command.Stdin = strings.NewReader(spec)
+		command.Env = append(os.Environ(), "SLYB_PALETTE_SCRIPT="+test.script)
+		out, err := command.Output()
+		code := 0
+		if exit, ok := err.(*exec.ExitError); ok {
+			code = exit.ExitCode()
+		} else if err != nil {
+			t.Fatalf("the palette did not run, build it with just palette: %v", err)
+		}
+		if code != test.exit {
+			t.Fatalf("%s exited %d, want %d", test.script, code, test.exit)
+		}
+		if test.exit != 0 {
+			continue
+		}
+		var chosen struct{ ID, Action, Query string }
+		if err := json.Unmarshal(out, &chosen); err != nil {
+			t.Fatalf("%s printed %q: %v", test.script, out, err)
+		}
+		if chosen.ID != test.id || chosen.Action != test.action || chosen.Query != test.query {
+			t.Fatalf("%s chose %+v, want %s %s %q", test.script, chosen, test.id, test.action, test.query)
+		}
 	}
 }

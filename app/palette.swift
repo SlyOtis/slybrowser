@@ -253,11 +253,45 @@ final class Palette: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         }
 
         refresh()
+        if let script = ProcessInfo.processInfo.environment["SLYB_PALETTE_SCRIPT"] {
+            play(script)
+        }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         opened = Date()
         panel.makeFirstResponder(search)
         search.currentEditor()?.selectedRange = NSRange(location: search.stringValue.count, length: 0)
+    }
+
+    func play(_ script: String) {
+        for step in script.split(separator: ",").map(String.init) {
+            if step.hasPrefix("type:") {
+                search.stringValue += step.dropFirst(5)
+                refresh()
+                continue
+            }
+            var code: UInt16 = 0
+            var flags: NSEvent.ModifierFlags = []
+            var text = ""
+            switch step {
+            case "down": code = 125
+            case "up": code = 126
+            case "esc": code = 53
+            case "return": code = 36
+            case "cmd+return": (code, flags) = (36, .command)
+            case "opt+return": (code, flags) = (36, .option)
+            case "shift+return": (code, flags) = (36, .shift)
+            case "cmd+delete": (code, flags) = (51, .command)
+            default:
+                if step.hasPrefix("cmd+") {
+                    (code, flags, text) = (18, .command, String(step.dropFirst(4)))
+                }
+            }
+            if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) {
+                _ = pressed(event)
+            }
+        }
+        exit(3)
     }
 
     func refresh() {

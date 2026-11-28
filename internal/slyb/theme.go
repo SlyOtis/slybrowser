@@ -48,7 +48,7 @@ func NewThemeCommand() *cobra.Command {
 			}
 			area := strconv.Itoa(numbers[0]) + "," + strconv.Itoa(numbers[1]) + "," + strconv.Itoa(numbers[2]) + "," + strconv.Itoa(numbers[3])
 			if out, err := exec.CommandContext(cmd.Context(), "screencapture", "-x", "-t", "png", "-R", area, path).CombinedOutput(); err != nil {
-				return cli.Refused("screencapture failed: "+string(out), "allow Zen to record the screen in System Settings, Privacy and Security")
+				return cli.Refused("screencapture failed: "+string(out), "allow Slyb to record the screen in System Settings, Privacy and Security")
 			}
 			file, err := os.Open(path)
 			if err != nil {
