@@ -5,7 +5,7 @@ APP_NAME := "slyb"
 default:
     @just --list
 
-build:
+build: palette
     go build -ldflags "-X github.com/slyotis/slybrowser/internal/slyb.Version=${SLYB_VERSION:-dev}" -o dist/{{APP_NAME}} ./cmd/slyb
 
 install: install-cli
@@ -36,3 +36,7 @@ icon:
     for size in 16 32 128 256 512; do rsvg-convert -w $size -h $size app/owl.svg -o dist/slyb.iconset/icon_${size}x${size}.png; rsvg-convert -w $((size * 2)) -h $((size * 2)) app/owl.svg -o dist/slyb.iconset/icon_${size}x${size}@2x.png; done
     iconutil -c icns dist/slyb.iconset -o app/slyb.icns
     rsvg-convert -w 256 -h 256 app/owl.svg -o raycast/slyb.png
+
+palette:
+    mkdir -p raycast/bin
+    swiftc -O app/palette.swift -o raycast/bin/slyb-palette

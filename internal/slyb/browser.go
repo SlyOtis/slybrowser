@@ -476,7 +476,7 @@ func PostRaycast(assets fs.FS) (string, error) {
 			return err
 		}
 		mode := os.FileMode(0o600)
-		if strings.HasSuffix(path, ".sh") {
+		if strings.HasSuffix(path, ".sh") || strings.HasPrefix(path, "raycast/bin/") {
 			mode = 0o700
 		}
 		return os.WriteFile(target, content, mode)
@@ -536,7 +536,10 @@ func PostLaunchers(assets fs.FS, raycast, root string) ([]string, error) {
 			return nil, fmt.Errorf("%s has no @raycast.title", script)
 		}
 		slug := strings.TrimSuffix(filepath.Base(script), ".sh")
-		name := browserName + " " + title
+		name := title
+		if !strings.Contains(title, browserName) {
+			name = browserName + " " + title
+		}
 		bundle := filepath.Join(root, name+".app")
 		if err := os.MkdirAll(filepath.Join(bundle, "Contents", "MacOS"), 0o755); err != nil {
 			return nil, err

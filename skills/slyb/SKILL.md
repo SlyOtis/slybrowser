@@ -71,10 +71,12 @@ The one time Arc and Dia import is a repo recipe, not a command: `just import di
 
 ## Raycast and Spotlight
 
-`slyb install` writes one set of commands twice: as Raycast script commands in `~/.slyb/raycast`, and as one launcher app per command in `~/Applications/Slyb`, which Spotlight finds by typing Slyb. The commands are Open Tab, Close Tab, Lookup Tab, Switch Workspace, Open Space, Open Group and Organize Tabs. In Raycast each takes its argument inline; without one, and always from Spotlight, it asks in a dialog or shows a list to pick from.
+`slyb install` writes one set of commands twice: as Raycast script commands in `~/.slyb/raycast`, and as one launcher app per command in `~/Applications/Slyb`, which Spotlight finds by typing Slyb. The commands are Search Slyb, Open Tab, Close Tab, Lookup Tab, Switch Workspace, Open Space, Open Group and Organize Tabs. In Raycast each takes its text inline, and text that matches one row acts at once; without text, and always from Spotlight, the Slyb palette opens.
+
+The palette is a native floating panel, `app/palette.swift`, built by `just palette` into `raycast/bin/slyb-palette`: a search field, rows in sections with an icon, a description and a badge, and the keys in its footer. Typing filters; ↵ runs the row, ⌘⌫ closes a tab, ⌘1 to ⌘9 pick a row, ↑↓ or ⌃N ⌃P move, esc or a click outside closes it. Text that matches nothing opens as an address or as a search with the browser's own search engine. Search Slyb holds everything: the commands, workspaces, spaces, groups, open tabs and history. The palette reads a json spec on stdin (`title`, `rows` with `id`, `title`, `subtitle`, `badge`, `symbol`, `tint`, `section`, `actions`, `typed`) and prints the chosen `id`, `action` and `query`.
 
 1. Raycast reads the folder only after it is added once by hand: Raycast Settings, Extensions, Script Commands, Add Directories, `~/.slyb/raycast`. A hotkey is bound to a command in the same list. Raycast has no command for either.
-2. A new command is a script in the repo's `raycast/` with its `@raycast.title`; its Spotlight launcher is made from that title on the next `just install`.
+2. A new command is a script in the repo's `raycast/` with its `@raycast.title`: it builds rows with the jq definitions in `lib/slyb.sh`, pipes them to `palette` and hands the answer to `act`. Its Spotlight launcher is made from that title on the next `just install`.
 
 ## Driving a page of Zen with an automation tool
 

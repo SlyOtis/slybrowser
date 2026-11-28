@@ -6,14 +6,11 @@
 # @raycast.packageName Slyb
 # @raycast.icon slyb.png
 # @raycast.argument1 { "type": "text", "placeholder": "group", "optional": true }
-# @raycast.description Open a new tab in a group by its title, in the group's workspace and login
+# @raycast.description Open a new tab in a group, in the group's own workspace and login. A title that matches one group opens at once; otherwise pick it in the palette.
 
 source "$(dirname "$0")/lib/slyb.sh"
 
 groups=$(sb group get) || exit $?
-group=$(printf '%s' "$groups" | jq -r --arg q "$1" "$JQ_DEFS"'.[] | select(.title | named($q)) | [.id, (.title | line) + "  ·  " + .shelf + "  ·  \(.pages) pages"] | @tsv' | pick "Open group")
-[ "$group" != cancel ] || exit 0
-[ -n "$group" ] || fail "No group matches ${1:-the choice}"
-sb tab create --group "$group" >/dev/null || exit $?
-front
-echo "Opened the group"
+workspaces=$(sb workspace get) || exit $?
+chosen=$(jq -n --argjson groups "$groups" --argjson workspaces "$workspaces" "$JQ_DEFS"'{actions: open_actions, rows: ($groups | group_rows($workspaces | names))}' | palette "Open Group" "Pick a group" "$1")
+act "$chosen"

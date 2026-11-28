@@ -762,7 +762,7 @@ func TestPostRaycastAndLaunchers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"slyb-open-tab.sh", "slyb-close-tab.sh", "slyb-lookup-tab.sh", "slyb-workspace.sh", "slyb-space.sh", "slyb-group.sh", "slyb-organize.sh"} {
+	for _, name := range []string{"slyb-search.sh", "slyb-open-tab.sh", "slyb-close-tab.sh", "slyb-lookup-tab.sh", "slyb-workspace.sh", "slyb-space.sh", "slyb-group.sh", "slyb-organize.sh"} {
 		info, err := os.Stat(filepath.Join(raycast, name))
 		if err != nil || info.Mode().Perm()&0o100 == 0 {
 			t.Fatalf("%s is not an executable script: %v", name, err)
@@ -775,7 +775,7 @@ func TestPostRaycastAndLaunchers(t *testing.T) {
 	}
 	root := filepath.Join(home, "Applications", browserName)
 	launchers, err := PostLaunchers(slybrowser.Assets, raycast, root)
-	if err != nil || len(launchers) != 7 {
+	if err != nil || len(launchers) != 8 {
 		t.Fatalf("launchers = %v, %v", launchers, err)
 	}
 	bundle := filepath.Join(root, "Slyb Open Tab.app")

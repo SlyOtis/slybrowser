@@ -5,17 +5,15 @@
 # @raycast.mode silent
 # @raycast.packageName Slyb
 # @raycast.icon slyb.png
-# @raycast.argument1 { "type": "text", "placeholder": "github.com/acme", "optional": true }
-# @raycast.description Open an address in a new tab of the active workspace
+# @raycast.argument1 { "type": "text", "placeholder": "address or search words", "optional": true }
+# @raycast.description Open an address or a search in a new tab of the active workspace. With no text the palette opens on your most visited pages; ↵ opens the row, any other text opens as typed.
 
 source "$(dirname "$0")/lib/slyb.sh"
 
-url=${1:-$(ask "Address to open")}
-[ -n "$url" ] || exit 0
-case $url in
-  *://* | about:*) ;;
-  *) url="https://$url" ;;
-esac
-sb tab create "$url" --select --claude=false >/dev/null || exit $?
-front
-echo "Opened $url"
+if [ -n "$1" ]; then
+  act "$(jq -n --arg query "$1" '{id: "typed", action: "open", query: $query}')"
+  exit 0
+fi
+history=$(sb history get --limit 200) || exit $?
+chosen=$(jq -n --argjson history "$history" "$JQ_DEFS"'{actions: open_actions, typed: typed_row, rows: ($history | history_rows([]))}' | palette "Open Tab" "Address, search words or a visited page" "")
+act "$chosen"

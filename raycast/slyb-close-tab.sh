@@ -5,12 +5,8 @@
 # @raycast.mode silent
 # @raycast.packageName Slyb
 # @raycast.icon slyb.png
-# @raycast.description Close the selected tab
+# @raycast.description Close the tab in front in the Slyb window, at once and without a palette. To close another tab use Lookup Tab and ⌘⌫.
 
 source "$(dirname "$0")/lib/slyb.sh"
 
-tabs=$(sb tab get) || exit $?
-tab=$(printf '%s' "$tabs" | jq -r 'map(select(.selected))[0] // empty | [.id, (.title | if . == "" then "the tab" else . end)] | @tsv')
-[ -n "$tab" ] || fail "No tab is selected"
-sb tab delete "${tab%%$'\t'*}" >/dev/null || exit $?
-echo "Closed ${tab#*$'\t'}"
+act '{"id": "cmd:close", "action": "open", "query": ""}'
