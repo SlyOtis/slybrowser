@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "browser/welcome.html"
+        ],
+        "createdAt": "2026-11-28T15:33:45.430Z",
+        "reason": "session judgment, not user confirmed: the only coloured glow is the 6px .bud dot on the journey tree in welcome.css, a literal bud, in place since the initial commit bacb81e"
+      }
+    ]
+  }
+}
