@@ -281,8 +281,12 @@ final class Palette: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
         }
         items = []
         var number = 0
+        var fallback: Row?
         if let typed = spec.typed, !query.isEmpty {
             let row = Row(id: typed.id, title: typed.title.replacingOccurrences(of: "%@", with: query), subtitle: typed.subtitle, badge: nil, symbol: typed.symbol, tint: typed.tint, section: nil)
+            fallback = row
+        }
+        if let row = fallback, ranked.isEmpty {
             items.append(.row(row, number))
             number += 1
         }
@@ -294,6 +298,10 @@ final class Palette: NSObject, NSApplicationDelegate, NSTableViewDataSource, NST
                 items.append(.row(entry.0, number))
                 number += 1
             }
+        }
+        if let row = fallback, !ranked.isEmpty {
+            items.append(.row(row, number))
+            number += 1
         }
         count.stringValue = number == 1 ? "1 result" : "\(number) results"
         table.reloadData()
