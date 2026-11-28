@@ -883,3 +883,15 @@ func TestPalette(t *testing.T) {
 		}
 	}
 }
+
+func TestCreditText(t *testing.T) {
+	got := creditText("community-exp = kept\ncommunity-2 = { -brand-short-name } is designed by someone\nhelpus = kept\n")
+	if got != "community-exp = kept\n"+creditLine+"\nhelpus = kept\n" {
+		t.Fatalf("creditText = %q", got)
+	}
+	for _, name := range []string{"community-mozillaLink", "community-creditsLink", "Firefox", "Gecko", "Zen Browser", "-vendor-short-name"} {
+		if !strings.Contains(creditLine, name) {
+			t.Fatalf("the credit line lost %s", name)
+		}
+	}
+}

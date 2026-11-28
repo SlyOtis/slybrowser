@@ -344,6 +344,20 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 
 var brandWord = regexp.MustCompile(`\bZen( Browser)?\b`)
 
+const creditFile = "localization/en-US/browser/aboutDialog.ftl"
+
+const creditLine = `community-2 = { -brand-short-name } stands on <label data-l10n-name="community-mozillaLink">Firefox and its Gecko engine</label>, by way of Zen Browser from the { -vendor-short-name }: a <label data-l10n-name="community-creditsLink">global community</label> whose work is what lets a browser enter the AI era without becoming yet another wrapper app.`
+
+func creditText(text string) string {
+	lines := strings.Split(text, "\n")
+	for index, line := range lines {
+		if strings.HasPrefix(line, "community-2 = ") {
+			lines[index] = creditLine
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func brandText(text string) string {
 	lines := strings.Split(text, "\n")
 	for index, line := range lines {
@@ -388,7 +402,11 @@ func putBrand(archive string, assets fs.FS) error {
 			if err != nil {
 				return err
 			}
-			if text := brandText(string(raw)); text != string(raw) {
+			text := brandText(string(raw))
+			if file.Name == creditFile {
+				text = creditText(text)
+			}
+			if text != string(raw) {
 				content = []byte(text)
 				texts++
 			}
