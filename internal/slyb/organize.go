@@ -579,13 +579,15 @@ func postOrganizeGroup(cmd *cobra.Command, index ProjectIndex, groupID, scope, i
 	return printValue(cmd, result)
 }
 
-const spaceArrangementSchema = `{"type":"object","properties":{"groups":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"space":{"type":"string"},"shelf":{"type":"string"}},"required":["group_id","space","shelf"],"additionalProperties":false}}},"required":["groups"],"additionalProperties":false}`
+const spaceArrangementSchema = `{"type":"object","properties":{"groups":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"space":{"type":"string"},"shelf":{"type":"string"},"into":{"type":"string"},"section":{"type":"string"}},"required":["group_id","space","shelf","into","section"],"additionalProperties":false}}},"required":["groups"],"additionalProperties":false}`
 
 type spaceArrangement struct {
 	Groups []struct {
 		GroupID string `json:"group_id"`
 		Space   string `json:"space"`
 		Shelf   string `json:"shelf"`
+		Into    string `json:"into"`
+		Section string `json:"section"`
 	} `json:"groups"`
 }
 
@@ -593,7 +595,7 @@ func instructionText(instruction string) string {
 	if strings.TrimSpace(instruction) == "" {
 		return ""
 	}
-	return fmt.Sprintf("The user asked for this, and it comes before the organization rules: %s\n\n", strings.TrimSpace(instruction))
+	return fmt.Sprintf("The user asked for this, and it decides where things land: where it names or implies the space, group or section of a page or a group, follow it over the organization rules, the facts, how the user sorted before and every default below: %s\n\n", strings.TrimSpace(instruction))
 }
 
 func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction, model string) ([]string, []string, []string, error) {
@@ -602,11 +604,13 @@ func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction,
 		return nil, nil, nil, nil
 	}
 	outlinesJSON, _ := json.Marshal(outlines)
-	prompt := fmt.Sprintf("Arrange the groups of the user's browser workspace. %s\n\n%sGroups, with their space, shelf, section labels and a sample of their pages: %s\n\n"+
-		"Give every group_id once, in the order the groups should show, each with the space it belongs in by what a space is, "+
+	prompt := fmt.Sprintf("Arrange the groups of the user's browser workspace.\n\n%s%s\n\nGroups, with their space, shelf, section labels and a sample of their pages: %s\n\n"+
+		"Give every group_id once, in the order the groups should show, each with the space it belongs in, by the user's words first and then by what a space is, "+
 		"its present space or another existing one when it fits, or a new one named for the work in it in one to three words, and "+
 		"the shelf it belongs on inside that space: a short label that relates the groups on it, an existing shelf when it still "+
-		"fits, or empty for no shelf.", sidebarLevels, instructionText(instruction), outlinesJSON)
+		"fits, or empty for no shelf. A group is one piece of work; a group that is only a part of another, such as its test "+
+		"environment, its pull requests or one of its services, gives that group's group_id as into and the section label it becomes there, "+
+		"and its own sections nest under that label; every other group gives into and section empty.", instructionText(instruction), sidebarLevels, outlinesJSON)
 	var arranged spaceArrangement
 	finish := step("organize", fmt.Sprintf("Arranging %d groups", len(outlines)))
 	err := PostClaude(cmd.Context(), ClaudeCall{Prompt: prompt, Schema: spaceArrangementSchema, Model: model}, &arranged)
@@ -644,6 +648,45 @@ func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction,
 			moved = append(moved, group.Title+": "+from.Name+" → "+to.Name)
 		}
 		group.SpaceID = to.ID
+	}
+	nested := map[string]bool{}
+	for _, entry := range arranged.Groups {
+		into := strings.TrimSpace(entry.Into)
+		if !outlined[entry.GroupID] || !outlined[into] || into == entry.GroupID || nested[entry.GroupID] || nested[into] {
+			continue
+		}
+		group, _ := store.Group(entry.GroupID)
+		target, _ := store.Group(into)
+		if group.Project != "" || target.Project != "" || group.Login != target.Login {
+			continue
+		}
+		label := strings.TrimSpace(entry.Section)
+		if label == "" {
+			label = group.Title
+		}
+		for _, section := range group.Sections {
+			path := label
+			if section.Label != "" {
+				path += " / " + section.Label
+			}
+			for _, page := range section.Pages {
+				target.Add(path, KindSection, page)
+			}
+		}
+		if from := store.SpaceOf(group.SpaceID); from != nil {
+			emptied[from.ID] = from.Name
+		}
+		moved = append(moved, group.Title+" → "+target.Title+" / "+label)
+		nested[entry.GroupID] = true
+	}
+	if len(nested) > 0 {
+		groups := store.Groups[:0]
+		for _, group := range store.Groups {
+			if !nested[group.ID] {
+				groups = append(groups, group)
+			}
+		}
+		store.Groups = groups
 	}
 	for id, name := range emptied {
 		held := false

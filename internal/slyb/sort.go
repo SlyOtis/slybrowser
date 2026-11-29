@@ -305,8 +305,8 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 		for _, entry := range organization.Learned {
 			learned = append(learned, fmt.Sprintf("%s %s → %s / %s", entry.Action, trimURL(entry.URL), entry.Group, entry.Section))
 		}
-		prompt := fmt.Sprintf("Sort browser pages into the sidebar. %s\n\n"+
-			"%sRules:\n%s\n\nFacts about the user's sites:\n%s\n\nHow the user sorted before, newest last:\n%s\n\nThe sidebar now:\n%s\n\n"+
+		prompt := fmt.Sprintf("Sort browser pages into the sidebar.\n\n%s%s\n\n"+
+			"Rules:\n%s\n\nFacts about the user's sites:\n%s\n\nHow the user sorted before, newest last:\n%s\n\nThe sidebar now:\n%s\n\n"+
 			"Pages, one per line as id | title | address | project:\n%s\n\n"+
 			"Place every page. For each give its id, then the space, the group and the section it belongs in, in that order of "+
 			"importance: first the most meaningful space, then the group, then a short section label such as an environment, or an "+
@@ -315,7 +315,7 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 			"real name: list them in renames with the name their groups suggest. A group that sits in a space it does not belong in "+
 			"by what a space is, or in a space named for use, moves: list it in moves with its title, the space it is in and the "+
 			"space it belongs in, an existing one when it fits, and leave every other group where it is.",
-			sidebarLevels, instructionText(instruction), organization.Rules, findings, strings.Join(learned, "\n"), sortOutline(store, workspace), strings.Join(lines, "\n"))
+			instructionText(instruction), sidebarLevels, organization.Rules, findings, strings.Join(learned, "\n"), sortOutline(store, workspace), strings.Join(lines, "\n"))
 		var reply sortReply
 		finish := step("organize", fmt.Sprintf("Sorting %d pages", len(kept)))
 		err := PostClaude(ctx, ClaudeCall{Prompt: prompt, Schema: sortSchema, Model: model}, &reply)
