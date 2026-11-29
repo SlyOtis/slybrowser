@@ -28,6 +28,8 @@ type Tab struct {
 	Project      *string `json:"project"`
 	Pinned       bool    `json:"pinned"`
 	Essential    bool    `json:"essential"`
+	Held         bool    `json:"held"`
+	App          bool    `json:"app"`
 	Selected     bool    `json:"selected"`
 	Loaded       bool    `json:"loaded"`
 	LastAccessed string  `json:"last_accessed"`
@@ -154,7 +156,9 @@ func NewOrganizeCommand() *cobra.Command {
 			"site, and sign-ins that led on to a real page are discarded, recorded in the space and their tabs closed. Then the\n" +
 			"rest go to claude as one line each with a compact outline of the spaces and groups, the rules, the findings and\n" +
 			"how the user sorted before. Every page resolves into a space, then a group, then a section, as an unverified\n" +
-			"page; new spaces and groups are made when nothing fits and spaces still called Space are named. Each placement is\n" +
+			"page; new spaces and groups are made when nothing fits and spaces still called Space are named. A group that sits\n" +
+			"in a space it does not belong in moves to the one it does, and a space that leaves empty is removed; a space is a\n" +
+			"working area of related work, never a name for how much something is used. Each placement is\n" +
 			"recorded in its space's history. --plan prints all of it and changes nothing. With --group, claude rearranges that\n" +
 			"one group into sections; with --page, only that page is sorted.",
 		Example: "slyb organize --plan",
@@ -451,7 +455,7 @@ func postOrganizeGroup(cmd *cobra.Command, index ProjectIndex, groupID, scope, i
 	taken := map[string]bool{}
 	var loose []candidate
 	for _, tab := range tabs {
-		if tab.Essential || !strings.HasPrefix(tab.URL, "http") || store.Contains(tab.URL) {
+		if tab.Essential || tab.Held || tab.App || !strings.HasPrefix(tab.URL, "http") || store.Contains(tab.URL) {
 			continue
 		}
 		byID[tab.ID] = Page{URL: tab.URL, Title: tab.Title}

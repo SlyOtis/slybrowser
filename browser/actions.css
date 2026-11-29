@@ -497,6 +497,10 @@ svg {
   box-shadow: 0 0 0 2px var(--green);
 }
 
+.node[data-attention="true"] {
+  box-shadow: 0 0 0 2px var(--red);
+}
+
 .node[data-state="failed"] {
   box-shadow: 0 0 0 2px var(--red);
 }

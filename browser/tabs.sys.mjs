@@ -64,6 +64,8 @@ export function describeTab(tab) {
     project: State.projectOf(url),
     pinned: tab.pinned,
     essential: tab.hasAttribute("zen-essential"),
+    held: tab.hasAttribute("sly-held"),
+    app: JSON.parse(Services.prefs.getStringPref(pinnedPref, "[]")).some(app => app.space === tab.getAttribute("zen-workspace-id") && (app.url === url || app.url === tab.getAttribute("sly-page"))),
     selected: tab.selected,
     loaded: !tab.hasAttribute("pending"),
     last_accessed: new Date(tab.lastAccessed).toISOString(),
@@ -168,6 +170,24 @@ export function postLazyTab(win, { url, title }, space, { pinned = true } = {}) 
 }
 
 
+export function postHeldTab(win, url, space) {
+  const held = realTabs(win).find(tab => tab.getAttribute("sly-held") === url && (!space || tab.getAttribute("zen-workspace-id") === space));
+  if (held && !held.hasAttribute("pending")) {
+    return { tab: held, made: false };
+  }
+  if (held) {
+    win.gBrowser.removeTab(held);
+  }
+  const tab = win.gBrowser.addTrustedTab(url, { inBackground: true, skipAnimation: true, userContextId: getSpaceContext(win, space) });
+  if (space) {
+    win.gZenWorkspaces.moveTabToWorkspace(tab, space);
+  }
+  win.gBrowser.pinTab(tab);
+  lazy.SessionStore.setCustomTabValue(tab, "sly-held", url);
+  tab.setAttribute("sly-held", url);
+  return { tab, made: true };
+}
+
 export async function postOpenPage(win, url, space, { userContextId = getSpaceContext(win, space) } = {}) {
   const open = realTabs(win).find(tab => (tab.getAttribute("sly-page") === url || tabUrl(tab) === url) && tab.userContextId === userContextId && (!space || tab.getAttribute("zen-workspace-id") === space));
   if (open) {
@@ -243,3 +263,15 @@ export function putSpaceLook(win, space, { color } = {}) {
     win.gZenThemePicker.onWorkspaceChange(win.gZenWorkspaces.getWorkspaceFromId(space.uuid));
   }
 }
+
+export async function postTabScript(tab, script, message) {
+  const extension = WebExtensionPolicy.getByID("slybrowser@slytech.no").extension;
+  const [result] = await extension.tabManager
+    .getWrapper(tab)
+    .executeScript({ extension, uri: extension.baseURI }, { code: `(${script})(${JSON.stringify(message)})`, file: null, frameId: null, allFrames: null, matchAboutBlank: null, runAt: null, cssOrigin: null });
+  return result;
+}
+
+export const fetchedPages = new Map();
+
+export const pinnedPref = "slybrowser.apps.pinned";

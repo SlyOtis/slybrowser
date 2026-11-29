@@ -2144,6 +2144,11 @@ menuitem.menuitem-iconic[image^="chrome://global/skin/icons/"] {
   font-size: 1em;
 }
 
+.sly-space-head > .sly-row-live {
+  color: white;
+  background: #d9483b;
+}
+
 .sly-space-head > .sly-card-count {
   opacity: 0.6;
 }
@@ -2227,6 +2232,39 @@ menuitem.menuitem-iconic[image^="chrome://global/skin/icons/"] {
 
 .sly-card-tab[sly-live] > .sly-row-live:hover {
   background: color-mix(in srgb, currentColor 28%, transparent);
+}
+
+.sly-card-tab[sly-handled] {
+  opacity: 0.45;
+}
+
+#zen-workspaces-button {
+  padding-block-start: 0.7em;
+  margin-block-start: -0.7em;
+  padding-inline-end: 1em;
+  margin-inline-end: -1em;
+}
+
+#zen-workspaces-button > toolbarbutton {
+  position: relative;
+}
+
+#zen-workspaces-button > toolbarbutton > .sly-space-badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  translate: 50% -50%;
+  margin: 0;
+  min-width: 1.5em;
+  padding: 0 0.35em;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: center;
+  color: white;
+  background: #d9483b;
+  pointer-events: none;
 }
 
 .sly-live-child {

@@ -35,6 +35,8 @@ type Sorted struct {
 	Discarded []Discarded `json:"discarded"`
 	Spaces    []string    `json:"new_spaces"`
 	Renamed   []string    `json:"renamed_spaces"`
+	Moved     []string    `json:"moved_groups"`
+	Removed   []string    `json:"removed_spaces"`
 	Frequent  []string    `json:"frequent"`
 }
 
@@ -51,9 +53,20 @@ type sortReply struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"renames"`
+	Moves []struct {
+		Group string `json:"group"`
+		From  string `json:"from"`
+		To    string `json:"to"`
+	} `json:"moves"`
 }
 
-const sortSchema = `{"type":"object","properties":{"placements":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"space":{"type":"string"},"group":{"type":"string"},"section":{"type":"string"}},"required":["id","space","group","section"],"additionalProperties":false}},"renames":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}}},"required":["placements","renames"],"additionalProperties":false}`
+const sidebarLevels = "The sidebar has spaces, each space holds groups, each group holds sections. A space is one working area: a client, a " +
+	"product, a team or an area of life, holding the groups of work that relate to each other. A group is one piece of work in " +
+	"it: a project, a task or a topic. A section splits a group, such as by environment. How often or how recently something " +
+	"is used never names a space and never decides which space a group or a page belongs in: use is the order of the groups " +
+	"in a space and of the pages in a group, and the sidebar works that order out itself."
+
+const sortSchema = `{"type":"object","properties":{"placements":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"space":{"type":"string"},"group":{"type":"string"},"section":{"type":"string"}},"required":["id","space","group","section"],"additionalProperties":false}},"renames":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}},"moves":{"type":"array","items":{"type":"object","properties":{"group":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"}},"required":["group","from","to"],"additionalProperties":false}}},"required":["placements","renames","moves"],"additionalProperties":false}`
 
 var (
 	errorTitle  = regexp.MustCompile(`(?i)^(404|page not found|not found|error|this page isn.t available)\b|\b404\b`)
@@ -66,7 +79,9 @@ func sortKey(raw string) string {
 	if err != nil {
 		return raw
 	}
-	parsed.Fragment = ""
+	if !strings.Contains(parsed.Fragment, "/") {
+		parsed.Fragment = ""
+	}
 	query := parsed.Query()
 	for key := range query {
 		if noiseParams.MatchString(key) {
@@ -75,6 +90,12 @@ func sortKey(raw string) string {
 	}
 	parsed.RawQuery = query.Encode()
 	parsed.Host = strings.TrimPrefix(strings.ToLower(parsed.Host), "www.")
+	if authSignal.MatchString(parsed.Path) {
+		parsed.RawQuery = ""
+		if host := parsed.Hostname(); host == "127.0.0.1" || host == "localhost" {
+			parsed.Host = host
+		}
+	}
 	parsed.Path = strings.TrimSuffix(parsed.Path, "/")
 	return parsed.String()
 }
@@ -155,7 +176,7 @@ func discardPages(candidates []sortCandidate) ([]sortCandidate, []Discarded) {
 func sortOutline(store GroupStore, workspace string) string {
 	var lines []string
 	for _, space := range store.Spaces {
-		if space.Workspace != workspace {
+		if space.Workspace != workspace || strings.EqualFold(space.Name, SpaceAttention) {
 			continue
 		}
 		lines = append(lines, "space: "+space.Name)
@@ -214,7 +235,7 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 	var candidates []sortCandidate
 	taken := map[string]bool{}
 	for _, tab := range tabs {
-		if tab.Essential || tab.Pinned || !strings.HasPrefix(tab.URL, "http") || store.Contains(tab.URL) || (pageURL != "" && tab.URL != pageURL) {
+		if tab.Essential || tab.Held || tab.App || !strings.HasPrefix(tab.URL, "http") || store.Contains(tab.URL) || (pageURL != "" && tab.URL != pageURL) {
 			continue
 		}
 		taken[tab.URL] = true
@@ -238,7 +259,7 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].At > candidates[j].At })
 	kept, discarded := discardPages(candidates)
-	result := Sorted{Plan: plan, Placed: []Placed{}, Discarded: discarded, Spaces: []string{}, Renamed: []string{}, Frequent: []string{}}
+	result := Sorted{Plan: plan, Placed: []Placed{}, Discarded: discarded, Spaces: []string{}, Renamed: []string{}, Moved: []string{}, Removed: []string{}, Frequent: []string{}}
 	if pageURL != "" {
 		kept, result.Discarded = candidates, []Discarded{}
 	}
@@ -281,15 +302,17 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 		for _, entry := range organization.Learned {
 			learned = append(learned, fmt.Sprintf("%s %s → %s / %s", entry.Action, trimURL(entry.URL), entry.Group, entry.Section))
 		}
-		prompt := fmt.Sprintf("Sort browser pages into the sidebar. It has spaces, each space holds groups, each group holds sections.\n\n"+
+		prompt := fmt.Sprintf("Sort browser pages into the sidebar. %s\n\n"+
 			"%sRules:\n%s\n\nFacts about the user's sites:\n%s\n\nHow the user sorted before, newest last:\n%s\n\nThe sidebar now:\n%s\n\n"+
 			"Pages, one per line as id | title | address | project:\n%s\n\n"+
 			"Place every page. For each give its id, then the space, the group and the section it belongs in, in that order of "+
 			"importance: first the most meaningful space, then the group, then a short section label such as an environment, or an "+
 			"empty section. Use the exact name of an existing space or group when one fits; otherwise name a new one in one to three "+
-			"words. A new space only for a clearly separate area of life or work. Spaces still called Space get a real name: list "+
-			"them in renames with the name their groups suggest.",
-			instructionText(instruction), organization.Rules, findings, strings.Join(learned, "\n"), sortOutline(store, workspace), strings.Join(lines, "\n"))
+			"words. A new space only for a clearly separate working area, named for the work in it. Spaces still called Space get a "+
+			"real name: list them in renames with the name their groups suggest. A group that sits in a space it does not belong in "+
+			"by what a space is, or in a space named for use, moves: list it in moves with its title, the space it is in and the "+
+			"space it belongs in, an existing one when it fits, and leave every other group where it is.",
+			sidebarLevels, instructionText(instruction), organization.Rules, findings, strings.Join(learned, "\n"), sortOutline(store, workspace), strings.Join(lines, "\n"))
 		var reply sortReply
 		finish := step("organize", fmt.Sprintf("Sorting %d pages", len(kept)))
 		err := PostClaude(ctx, ClaudeCall{Prompt: prompt, Schema: sortSchema, Model: model}, &reply)
@@ -303,6 +326,35 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 				space.Name = strings.TrimSpace(rename.To)
 				renamed[strings.ToLower(rename.From)] = space.Name
 				result.Renamed = append(result.Renamed, rename.From+" → "+space.Name)
+			}
+		}
+		emptied := map[string]string{}
+		for _, move := range reply.Moves {
+			name := strings.TrimSpace(move.To)
+			if to, ok := renamed[strings.ToLower(name)]; ok {
+				name = to
+			}
+			source := strings.TrimSpace(move.From)
+			if to, ok := renamed[strings.ToLower(source)]; ok {
+				source = to
+			}
+			from := store.SpaceNamed(workspace, source)
+			if pageURL != "" || from == nil || name == "" || strings.EqualFold(from.Name, name) || strings.EqualFold(from.Name, SpaceAttention) || strings.EqualFold(name, SpaceAttention) {
+				continue
+			}
+			fromID, fromName := from.ID, from.Name
+			for i := range store.Groups {
+				if store.Groups[i].Space != workspace || store.Groups[i].SpaceID != fromID || store.Groups[i].Title == claudeGroupTitle || !strings.EqualFold(store.Groups[i].Title, strings.TrimSpace(move.Group)) {
+					continue
+				}
+				to := store.SpaceNamed(workspace, name)
+				if to == nil {
+					to = store.PostSpace(workspace, name)
+					result.Spaces = append(result.Spaces, to.Name)
+				}
+				store.Groups[i].SpaceID = to.ID
+				emptied[fromID] = fromName
+				result.Moved = append(result.Moved, store.Groups[i].Title+": "+fromName+" → "+to.Name)
 			}
 		}
 		for _, entry := range reply.Placements {
@@ -336,6 +388,23 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 			record := store.SpaceOf(spaceID)
 			record.History = append(record.History, SortRecord{At: now(), URL: item.URL, Title: item.Title, Group: target.Title, Section: entry.Section})
 		}
+		for id, name := range emptied {
+			held := false
+			for _, group := range store.Groups {
+				held = held || group.SpaceID == id
+			}
+			if held {
+				continue
+			}
+			spaces := store.Spaces[:0]
+			for _, space := range store.Spaces {
+				if space.ID != id {
+					spaces = append(spaces, space)
+				}
+			}
+			store.Spaces = spaces
+			result.Removed = append(result.Removed, name)
+		}
 	}
 	for _, entry := range result.Discarded {
 		home := store.DefaultSpace(workspace)
@@ -364,7 +433,7 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 			result.Frequent = append(result.Frequent, entry.URL)
 		}
 	}
-	result.Summary = fmt.Sprintf("%d pages placed, %d discarded, %d new spaces", len(result.Placed), len(result.Discarded), len(result.Spaces))
+	result.Summary = fmt.Sprintf("%d pages placed, %d discarded, %d new spaces, %d groups moved", len(result.Placed), len(result.Discarded), len(result.Spaces), len(result.Moved))
 	if plan {
 		return printValue(cmd, result)
 	}

@@ -36,6 +36,7 @@ export const State = {
   projects: [],
   settings: {},
   live: [],
+  badges: {},
   triggers: {},
   pages: "",
 
@@ -55,7 +56,14 @@ export const State = {
   },
 
   async loadLive() {
-    this.live = (await readJSON(paths.live, { items: [] })).items ?? [];
+    const store = await readJSON(paths.live, { items: [] });
+    this.live = store.items ?? [];
+    this.badges = store.badges ?? {};
+  },
+
+  badge(workspace) {
+    const active = new Set(Object.values(this.triggers).flat().map(entry => entry.action));
+    return Object.entries(this.badges[workspace] ?? {}).reduce((sum, [action, count]) => sum + (active.has(action) ? count : 0), 0);
   },
 
   async loadTriggers() {

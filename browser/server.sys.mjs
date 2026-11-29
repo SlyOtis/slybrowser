@@ -8,7 +8,10 @@ import {
   getNamedTabs,
   getSpaceContext,
   getTab,
+  fetchedPages,
+  postHeldTab,
   postLazyTab,
+  postTabScript,
   putSpaceLook,
   putTabContext,
   tabLogin,
@@ -17,6 +20,7 @@ import {
   tabUrl,
 } from "resource://slybrowser/tabs.sys.mjs";
 import { attachWindows, postGroupTab, refreshWindows } from "resource://slybrowser/window.sys.mjs";
+import { pageScript } from "resource://slybrowser/page.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -128,6 +132,10 @@ const handlers = {
   "tab.delete": deleteTabs,
   "tab.content": getTabContent,
   "tab.metadata": getTabMetadata,
+  "page.html": params => postPage("html", params),
+  "page.query": params => postPage("query", params),
+  "page.click": params => postPage("click", params),
+  "page.fetch": getFetchedPage,
   "folder.get": getFolders,
   "groups.reload": putGroups,
   "live.reload": putLive,
@@ -268,6 +276,73 @@ async function getTabContent({ id }) {
 async function getTabMetadata({ id }) {
   const { tab, actor } = pageExtractor(id);
   return { ...describeTab(tab), metadata: (await actor.getPageMetadata()) ?? {} };
+}
+
+const pageWait = { html: 2500, query: 6000, click: 6000 };
+const pageLoad = 30000;
+
+async function postPage(name, { url, space, selectors, selector, version }) {
+  if (!url) {
+    throw new Error("name the url of the page");
+  }
+  const win = browserWindow();
+  const { tab, made } = postHeldTab(win, url, space);
+  if (!made && name !== "click") {
+    tab.linkedBrowser.reload();
+  }
+  const pause = ms => new Promise(resolve => win.setTimeout(resolve, ms));
+  const until = Date.now() + pageLoad;
+  for (;;) {
+    await pause(400);
+    while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
+      if (Date.now() > until) {
+        throw new Error(`${url} did not finish loading`);
+      }
+      await pause(200);
+    }
+    try {
+      const result = await postTabScript(tab, pageScript, { name, selectors, selector, version, wait: pageWait[name] });
+      tab._slySignature = null;
+      return result;
+    } catch (error) {
+      if (Date.now() > until || !/destroyed before query/.test(String(error))) {
+        throw error;
+      }
+    }
+  }
+}
+
+const fetchedFor = 300000;
+
+async function getFetchedPage({ url, space, selectors, pattern = "" }) {
+  if (!url) {
+    throw new Error("name the url of the page");
+  }
+  const key = JSON.stringify([space ?? "", url.replace(/#.*$/, ""), selectors ?? null, pattern]);
+  const known = fetchedPages.get(key);
+  if (known && Date.now() - known.at < fetchedFor) {
+    return known.read;
+  }
+  const win = browserWindow();
+  const origin = new URL(url).origin;
+  const context = getSpaceContext(win, space);
+  const near = tab => !tab.hasAttribute("pending") && tab.userContextId === context && (!space || tab.getAttribute("zen-workspace-id") === space) && URL.parse(tabUrl(tab))?.origin === origin;
+  const tab = realTabs(win).filter(near).sort((a, b) => b.hasAttribute("sly-held") - a.hasAttribute("sly-held"))[0] ?? postHeldTab(win, `${origin}/`, space).tab;
+  const until = Date.now() + pageLoad;
+  while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
+    if (Date.now() > until) {
+      throw new Error(`${origin} did not finish loading`);
+    }
+    await new Promise(resolve => win.setTimeout(resolve, 200));
+  }
+  const read = await postTabScript(tab, pageScript, { name: "fetch", url, selectors, pattern });
+  for (const [old, entry] of fetchedPages) {
+    if (Date.now() - entry.at >= fetchedFor) {
+      fetchedPages.delete(old);
+    }
+  }
+  fetchedPages.set(key, { at: Date.now(), url: url.replace(/[?#].*$/, "").replace(/\/+$/, ""), read });
+  return read;
 }
 
 function getFolders({ space }) {

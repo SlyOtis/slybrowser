@@ -2,13 +2,11 @@ package slyb
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/nimling/nimbody/cli"
@@ -44,7 +42,8 @@ type LiveItem struct {
 }
 
 type LiveStore struct {
-	Items []LiveItem `json:"items"`
+	Items  []LiveItem                `json:"items"`
+	Badges map[string]map[string]int `json:"badges,omitempty"`
 }
 
 func livePath() (string, error) {
@@ -96,33 +95,24 @@ func getLiveSource(url string) string {
 	return LiveTitle
 }
 
-func getGitHubItems(ctx context.Context, repo, kind string) ([]LiveChild, error) {
-	if _, err := exec.LookPath("gh"); err != nil {
-		return nil, fmt.Errorf("gh is not installed")
+func getGitHubItems(ctx context.Context, repo, kind, workspace string) ([]LiveChild, error) {
+	method, address, link := "page.fetch", "https://github.com/"+repo+"/pulls?q=is%3Apr+is%3Aopen", `a[data-testid="listitem-title-link"]`
+	if kind == "issue" {
+		method, address, link = "page.query", "https://github.com/"+repo+"/issues?q=is%3Aissue+is%3Aopen", `a[data-testid="issue-listitem-title-link"]`
 	}
-	fields := "number,title,url"
-	if kind == "pr" {
-		fields += ",isDraft"
+	read, err := getPage(ctx, method, map[string]any{"url": address, "space": workspace, "selectors": map[string]any{"row": link, "url": "@href", "title": ""}})
+	if err == nil && read.Status >= 400 {
+		err = fmt.Errorf("%s answered %d", address, read.Status)
 	}
-	out, err := toolOutput(ctx, "", 15*time.Second, "gh", kind, "list", "--repo", repo, "--state", "open", "--json", fields, "--limit", "50")
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
-			return nil, fmt.Errorf("gh %s list: %s", kind, strings.TrimSpace(string(exit.Stderr)))
-		}
-		return nil, fmt.Errorf("gh %s list: %w", kind, err)
-	}
-	found := []struct {
-		Number  int    `json:"number"`
-		Title   string `json:"title"`
-		URL     string `json:"url"`
-		IsDraft bool   `json:"isDraft"`
-	}{}
-	if err := json.Unmarshal(out, &found); err != nil {
 		return nil, err
 	}
-	children := make([]LiveChild, 0, len(found))
-	for _, one := range found {
-		children = append(children, LiveChild{URL: one.URL, Title: one.Title, Kind: kind, Number: one.Number, Draft: one.IsDraft})
+	children := make([]LiveChild, 0, len(read.Rows))
+	for _, row := range read.Rows {
+		found, _ := row["url"].(string)
+		title, _ := row["title"].(string)
+		number, _ := strconv.Atoi(found[strings.LastIndex(found, "/")+1:])
+		children = append(children, LiveChild{URL: found, Title: title, Kind: kind, Number: number})
 	}
 	return children, nil
 }
@@ -372,7 +362,7 @@ func NewLiveCommand() *cobra.Command {
 	})
 	live.AddCommand(&cobra.Command{
 		Use:         "sync [url]",
-		Short:       "Sync every live item now, or the one named: a GitHub repository reads its open pull requests and issues with gh",
+		Short:       "Sync every live item now, or the one named: a GitHub repository reads its open pull requests and issues in the browser",
 		Example:     "slyb live sync https://github.com/SlyOtis/quillborne",
 		Args:        cobra.MaximumNArgs(1),
 		Annotations: map[string]string{cli.AnnotationMCP: "write"},

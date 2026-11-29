@@ -326,6 +326,10 @@ function renderGraph() {
       const node = make("div", "node");
       node.dataset.id = placed.id;
       node.dataset.kind = kind;
+      node.dataset.attention = String(!!placed.attention);
+      if (placed.attention) {
+        node.title = placed.attention;
+      }
       node.dataset.selected = String(state.selected?.kind === "node" && state.selected.id === placed.id);
       const tested = testState(placed);
       if (tested) node.dataset.state = tested;
@@ -522,7 +526,7 @@ function configure(placed) {
     });
   }
   if (kind !== "trigger" && kind !== "provider") {
-    fields.push({ key: "code", label: "Code", type: "code", value: entry.code, hint: placed.node ? "This is the catalogue's code. Change it and the node becomes a node of its own." : "Tengo. Reads input and data, returns what the next node receives. Helpers: tabs, page, content, github, place, group, order, live, emit." });
+    fields.push({ key: "code", label: "Code", type: "code", value: entry.code, hint: placed.node ? "This is the catalogue's code. Change it and the node becomes a node of its own." : "Tengo. Reads input and data, returns what the next node receives. Helpers: tabs, page, content, query, github, place, group, order, live, click, attention, badge, emit." });
   }
   return openDialog({
     title: `Configure ${placed.name}`,

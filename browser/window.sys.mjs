@@ -1,5 +1,6 @@
 import { State, logError, paths, runSlyb as runSlybCommand } from "resource://slybrowser/state.sys.mjs";
-import { browserWindows, dimmedColors, getSpaceContext, isPopup, loginColors, loginContext, postOpenPage, putSpaceLook, putTabContext, realTabs, tabId, tabLogin, tabUrl, themeFromColors, themeOpacity } from "resource://slybrowser/tabs.sys.mjs";
+import { pageScript } from "resource://slybrowser/page.sys.mjs";
+import { browserWindows, dimmedColors, fetchedPages, getSpaceContext, isPopup, loginColors, loginContext, pinnedPref, postOpenPage, postTabScript, putSpaceLook, putTabContext, realTabs, tabId, tabLogin, tabUrl, themeFromColors, themeOpacity } from "resource://slybrowser/tabs.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -26,6 +27,7 @@ const colorCache = new Map();
 const humanCache = new Map();
 const looseOrder = new Map();
 const groupOrder = new Map();
+const attentionSpace = "Attention";
 const searchEngines = ["https://www.google.com/search?%", "https://duckduckgo.com/?%", "https://www.bing.com/search?%", "https://search.brave.com/search?%"];
 
 export function attachWindows() {
@@ -40,6 +42,7 @@ export function refreshWindows() {
     tagTabs(win);
     renderCards(win);
     renderApps(win);
+    renderFooter(win);
   }
 }
 
@@ -432,6 +435,9 @@ function attach(win) {
   }
   win.setInterval(() => recordFocus(win, true), 60000);
   win.setInterval(() => postEvent("interval", {}), 60000);
+  win.setInterval(() => watchHeld(win).catch(logError), 10000);
+  win.addEventListener("TabSelect", () => noteInteraction(win, win.gBrowser.selectedTab));
+  win.addEventListener("TabClose", event => noteInteraction(win, event.target));
   win.addEventListener("TabSelect", () => postEvent("tab.selected", tabEvent(win.gBrowser.selectedTab)));
   win.addEventListener("TabOpen", event => win.setTimeout(() => event.target.isConnected && postEvent("tab.opened", tabEvent(event.target)), 0));
   win.addEventListener("TabClose", event => postEvent("tab.closed", tabEvent(event.target)));
@@ -439,6 +445,7 @@ function attach(win) {
     onLocationChange(browser, webProgress) {
       if (webProgress.isTopLevel) {
         const moved = win.gBrowser.getTabForBrowser(browser);
+        noteInteraction(win, moved);
         const address = browser.currentURI?.spec ?? "";
         if (moved?._slyOpener && /^https?:/.test(address)) {
           const opener = moved._slyOpener;
@@ -636,6 +643,10 @@ function tagTabs(win) {
     if (member && !tab.hasAttribute("sly-group")) {
       tab.setAttribute("sly-group", member);
     }
+    const held = lazy.SessionStore.getCustomTabValue(tab, "sly-held");
+    if (held && !tab.hasAttribute("sly-held")) {
+      tab.setAttribute("sly-held", held);
+    }
     const project = State.projectOf(tabUrl(tab));
     if (project) {
       tab.setAttribute("sly-project", project);
@@ -760,7 +771,7 @@ function groupCards(space, tabs) {
   }
   const members = new Set(State.groups.filter(group => group.space === space).map(group => group.id));
   const onApps = new Set(pinnedApps(space).map(app => app.url));
-  const loose = tabs.filter(tab => !onApps.has(tabUrl(tab)) && !onApps.has(tab.getAttribute("sly-page")) && !members.has(tab.getAttribute("sly-group")) && !held.has(tabUrl(tab)) && !held.has(tab.getAttribute("sly-page")) && /^https?:/.test(tabUrl(tab)));
+  const loose = tabs.filter(tab => !tab.hasAttribute("sly-held") && !onApps.has(tabUrl(tab)) && !onApps.has(tab.getAttribute("sly-page")) && !members.has(tab.getAttribute("sly-group")) && !held.has(tabUrl(tab)) && !held.has(tab.getAttribute("sly-page")) && /^https?:/.test(tabUrl(tab)));
   if (loose.length) {
     let order = looseOrder.get(space);
     if (!order) {
@@ -1093,7 +1104,7 @@ function renderCard(win, space, card, stats, openByUrl) {
   }
   node.toggleAttribute("sly-ai", thinking.has(card.key));
   const head = element(doc, "hbox", "sly-card-head", { align: "center" });
-  const total = card.parts.reduce((sum, part) => sum + part.pages.length, 0);
+  const total = card.parts.reduce((sum, part) => sum + part.pages.filter(page => !page.handled_at).length, 0);
   const sortItems = () => [
     element(doc, "menuitem", "sly-menu-header", { label: "Sort by", disabled: "true" }),
     ...radioItems(doc, `sly-sort-${card.key}`, [["relevance", "Relevance"], ["date", "Date"], ["used", "Most used"]], card.sort, sort =>
@@ -1206,6 +1217,7 @@ function renderRow(win, space, card, page, stats, openByUrl) {
   row.toggleAttribute("selected", !!tab?.selected);
   row.toggleAttribute("sly-open", !!tab && !tab.hasAttribute("pending"));
   row.toggleAttribute("unverified", !!page.unverified);
+  row.toggleAttribute("sly-handled", !!page.handled_at);
   const label = page.search ?? (page.title || stats.get(page.url)?.title || page.url.replace(/^https?:\/\/(www\.)?/, ""));
   row.append(
     iconImage(doc, "sly-card-icon", pageIcon(page, tab)),
@@ -1467,6 +1479,9 @@ function iconPanel(doc) {
 function sectionTree(parts) {
   const root = { label: "", path: "", children: new Map(), pages: [] };
   for (const part of parts) {
+    if (!part.pages.length) {
+      continue;
+    }
     let node = root;
     for (const name of (part.label ?? "").split(" / ").map(value => value.trim()).filter(Boolean)) {
       const path = node.path ? `${node.path} / ${name}` : name;
@@ -1481,7 +1496,7 @@ function sectionTree(parts) {
 }
 
 function treeCount(node) {
-  return node.pages.length + [...node.children.values()].reduce((sum, child) => sum + treeCount(child), 0);
+  return node.pages.filter(page => !page.handled_at).length + [...node.children.values()].reduce((sum, child) => sum + treeCount(child), 0);
 }
 
 const liveFolded = new Set();
@@ -2292,6 +2307,12 @@ async function placeExternal(win, first, url) {
     }
     if (group && match?.group) {
       await State.changeGroup(group.id, changed => {
+        const key = sortKey(url);
+        const known = changed.sections.flatMap(entry => entry.pages).find(page => sortKey(page.url) === key);
+        if (known) {
+          Object.assign(known, { url, title: tab.label, added_at: new Date().toISOString() });
+          return;
+        }
         let section = changed.sections.find(entry => entry.label === match.section);
         if (!section) {
           section = { id: Math.random().toString(16).slice(2, 14), label: match.section, kind: "section", pages: [] };
@@ -3342,6 +3363,14 @@ function renderFooter(win) {
     const space = win.gZenWorkspaces.getWorkspaceFromId(id);
     const icon = space?.icon ? "" : workspaceIcon(doc, id) ?? "";
     const shown = icon ? iconSource(icon) ?? icon : "";
+    const waiting = State.badge(id);
+    const badge = button.querySelector(":scope > .sly-space-badge") ?? (waiting ? button.appendChild(element(doc, "label", "sly-space-badge")) : null);
+    if (waiting) {
+      badge.setAttribute("value", String(waiting));
+      badge.setAttribute("tooltiptext", `${waiting} waiting for you in Attention`);
+    } else {
+      badge?.remove();
+    }
     if (button.dataset.slyIcon === shown) {
       continue;
     }
@@ -3444,7 +3473,7 @@ function iconize(menu) {
 function spaceBlocks(win, workspace, cards, render) {
   const doc = win.document;
   const spaces = (State.spaces ?? []).filter(space => space.workspace === workspace.id);
-  return spaces.map(space => {
+  return [...spaces].sort((a, b) => (b.name === attentionSpace) - (a.name === attentionSpace)).map(space => {
     const mine = cards.filter(card => !card.plain && (card.group?.space_id || spaces[0].id) === space.id);
     if (space.sort !== "manual") {
       let order = groupOrder.get(workspace.id);
@@ -3465,6 +3494,7 @@ function spaceBlocks(win, workspace, cards, render) {
     const head = element(doc, "hbox", "sly-space-head", { align: "center", tooltiptext: folded ? `Expand ${space.name}` : `Collapse ${space.name}` });
     const top = mine.filter(card => card.icon).sort((a, b) => b.weight - a.weight)[0];
     const icon = space.icon || top?.favicon || top?.icon;
+    const waiting = space.name === attentionSpace ? mine.reduce((sum, card) => sum + (card.group?.sections ?? []).reduce((count, section) => count + section.pages.filter(page => !page.handled_at).length, 0), 0) : 0;
     const more = element(doc, "toolbarbutton", "sly-card-more", { tooltiptext: `More for ${space.name}` });
     more.addEventListener("click", event => {
       stopEvent(event);
@@ -3473,7 +3503,8 @@ function spaceBlocks(win, workspace, cards, render) {
     head.append(
       icon === top?.favicon && icon ? iconImage(doc, "sly-space-head-icon", icon) : icon ? iconElement(doc, icon, "sly-space-head-icon") : element(doc, "box", "sly-space-head-icon"),
       element(doc, "label", "sly-space-head-name", { value: space.name, crop: "end", flex: "1" }),
-      element(doc, "label", "sly-card-count", { value: String(mine.length) }),
+      ...(waiting ? [element(doc, "label", "sly-row-live", { value: String(waiting), tooltiptext: `${waiting} waiting for you` })] : []),
+      element(doc, "label", "sly-card-count", { value: String(mine.length), tooltiptext: `${count(mine.length, "group")} in ${space.name}` }),
       more,
       element(doc, "image", "sly-card-chevron")
     );
@@ -3676,6 +3707,31 @@ function groupOfPage(url, space) {
   return holding.find(group => group.space === space) ?? holding[0] ?? null;
 }
 
+function sortKey(raw) {
+  const parsed = URL.parse(raw);
+  if (!parsed) {
+    return raw;
+  }
+  if (!parsed.hash.includes("/")) {
+    parsed.hash = "";
+  }
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (/^(utm_|fbclid$|gclid$|mc_|ref$|ref_src$)/.test(key)) {
+      parsed.searchParams.delete(key);
+    }
+  }
+  parsed.searchParams.sort();
+  parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  parsed.pathname = parsed.pathname.replace(/\/$/, "");
+  if (/(^|[/._-])(login|log-in|signin|sign-in|sign_in|oauth2?|authorize|callback|sso|saml|auth)([/._?-]|$)/i.test(parsed.pathname)) {
+    parsed.search = "";
+    if (["127.0.0.1", "localhost"].includes(parsed.hostname)) {
+      parsed.port = "";
+    }
+  }
+  return parsed.href;
+}
+
 function pageTaken(win, tab, url, space) {
   return realTabs(win).some(other => other !== tab && other.getAttribute("sly-page") === url && other.getAttribute("zen-workspace-id") === space);
 }
@@ -3693,7 +3749,6 @@ function tagTab(tab, key, value) {
   }
 }
 
-const pinnedPref = "slybrowser.apps.pinned";
 
 function pinnedApps(space) {
   return JSON.parse(Services.prefs.getStringPref(pinnedPref, "[]")).filter(app => app.space === space);
@@ -3734,6 +3789,61 @@ function openAppMenu(win, app, event) {
 function tabEvent(tab) {
   const group = groupOfTab(tab);
   return { id: tabId(tab), url: tabUrl(tab), title: tab.label, workspace: tab.getAttribute("zen-workspace-id") ?? "", space: group?.space_id ?? "", group: group?.id ?? "" };
+}
+
+const heldTimers = new Map();
+const heldDebounce = 3000;
+const heldSettle = 2000;
+
+function postHeldChanged(win, url, workspace, wait) {
+  const key = `${workspace} ${url}`;
+  win.clearTimeout(heldTimers.get(key));
+  heldTimers.set(key, win.setTimeout(() => {
+    heldTimers.delete(key);
+    postEvent("page.changed", { url, workspace });
+  }, wait));
+}
+
+function siteOf(address) {
+  try {
+    return new URL(address).host;
+  } catch {
+    return "";
+  }
+}
+
+function noteInteraction(win, tab) {
+  if (!tab || tab.hasAttribute("sly-held")) {
+    return;
+  }
+  const site = siteOf(tabUrl(tab));
+  const workspace = tab.getAttribute("zen-workspace-id");
+  const item = tabUrl(tab).replace(/[?#].*$/, "").replace(/\/+$/, "");
+  for (const [key, entry] of fetchedPages) {
+    if (entry.url === item) {
+      fetchedPages.delete(key);
+    }
+  }
+  for (const held of realTabs(win)) {
+    const url = held.getAttribute("sly-held");
+    if (url && site && siteOf(url) === site && held.getAttribute("zen-workspace-id") === workspace) {
+      postHeldChanged(win, url, workspace, heldDebounce);
+    }
+  }
+}
+
+async function watchHeld(win) {
+  for (const tab of realTabs(win)) {
+    const url = tab.getAttribute("sly-held");
+    if (!url || tab.hasAttribute("pending") || tab.linkedBrowser.webProgress?.isLoadingDocument) {
+      continue;
+    }
+    const read = await postTabScript(tab, pageScript, { name: "signature" });
+    if (tab._slySignature && tab._slySignature !== read.signature) {
+      postHeldChanged(win, url, tab.getAttribute("zen-workspace-id"), heldSettle);
+    }
+    tab._slySignature = read.signature;
+  }
 }
 
 const eventsRunning = new Set();

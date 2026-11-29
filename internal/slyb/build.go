@@ -243,12 +243,12 @@ func NewSpaceBuildCommand() *cobra.Command {
 				return err
 			}
 			prompt := fmt.Sprintf("Plan one space of the user's browser sidebar. What they asked for: %s\n\n"+
-				"The space holds groups, each group holds sections. Describe every group and section by the address prefixes it "+
+				"%s Describe every group and section by the address prefixes it "+
 				"covers, taken from the catalog, such as github.com/acme/widgets or app.tst.example.com, and list the "+
 				"repositories that belong in a group by name. Include everything that belongs, leave out what does not. Use an "+
 				"existing space name when one fits.\n\nThe sidebar now:\n%s\n\nSites, as prefix | pages | visits | sample titles:\n%s\n\n"+
 				"Local repositories, as name | remote | folder:\n%s",
-				args[0], sortOutline(store, workspace), strings.Join(lines, "\n"), strings.Join(repos, "\n"))
+				args[0], sidebarLevels, sortOutline(store, workspace), strings.Join(lines, "\n"), strings.Join(repos, "\n"))
 			var request buildPlan
 			finish := step("build", "Planning the space")
 			err = PostClaude(ctx, ClaudeCall{Prompt: prompt, Schema: buildSchema, Model: model}, &request)

@@ -10,6 +10,8 @@ build: palette
 
 install: install-cli
     `go env GOPATH`/bin/{{APP_NAME}} install
+    `go env GOPATH`/bin/{{APP_NAME}} skill install
+    `go env GOPATH`/bin/{{APP_NAME}} plugin install --claude
 
 install-cli: build
     install -m 755 dist/{{APP_NAME}} `go env GOPATH`/bin/{{APP_NAME}}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/nimling/nimbody/cli"
+	"github.com/nimling/nimflow/graph"
 	slybrowser "github.com/slyotis/slybrowser"
 )
 
@@ -306,6 +309,44 @@ func TestDiscardPages(t *testing.T) {
 	}
 	if reasons["4"] != "duplicate" || reasons["7"] != "error page" || !strings.HasPrefix(reasons["3"], "a step") || reasons["5"] != "a sign-in that led on" {
 		t.Fatalf("reasons = %v", reasons)
+	}
+}
+
+func TestPutGroupsDropsRepeatedEndpoints(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if sortKey("https://lcp.dugr.no/api/auth/login?cli_challenge=a&cli_state=b") != sortKey("https://lcp.dugr.no/api/auth/login?cli_challenge=c") {
+		t.Fatal("a sign-in endpoint is one page whatever its query")
+	}
+	if sortKey("http://127.0.0.1:56373/callback?code=a") != sortKey("http://127.0.0.1:61281/callback?code=b") {
+		t.Fatal("a loopback callback is one page whatever its port")
+	}
+	if sortKey("http://localhost:4200/") == sortKey("http://localhost:5173/") || sortKey("https://youtube.com/watch?v=a") == sortKey("https://youtube.com/watch?v=b") || sortKey("https://portal.azure.com/#@t/resource/a") == sortKey("https://portal.azure.com/#@t/resource/b") {
+		t.Fatal("pages that differ are kept apart")
+	}
+	store := GroupStore{Groups: []Group{{ID: "g1", Title: "Samna", Space: "w", Sections: []GroupSection{
+		{ID: "a", Label: "", Kind: KindSection, Pages: []GroupPage{
+			{URL: "https://lcp.dugr.no/api/auth/login?cli_challenge=a", AddedAt: "2026-11-01T00:00:00Z"},
+			{URL: "https://lcp.dugr.no/api/auth/login?cli_challenge=b", AddedAt: "2026-11-02T00:00:00Z"},
+			{URL: "https://lcp.dugr.no/", AddedAt: "2026-11-01T00:00:00Z"},
+		}},
+		{ID: "b", Label: "Auth", Kind: KindSection, Pages: []GroupPage{
+			{URL: "https://lcp.dugr.no/api/auth/login", Verified: true, AddedAt: "2026-10-01T00:00:00Z"},
+			{URL: "https://lcp.dugr.no/?utm_source=x", AddedAt: "2026-11-03T00:00:00Z"},
+		}},
+	}}}, Spaces: []Space{}}
+	if err := PutGroups(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections := got.Groups[0].Sections
+	if len(sections[0].Pages) != 0 || len(sections[1].Pages) != 2 {
+		t.Fatalf("repeated endpoints kept: %+v", sections)
+	}
+	if !sections[1].Pages[0].Verified || sections[1].Pages[0].URL != "https://lcp.dugr.no/api/auth/login" || sections[1].Pages[1].URL != "https://lcp.dugr.no/?utm_source=x" {
+		t.Fatalf("the verified page, then the newest, is kept in its own section: %+v", sections[1].Pages)
 	}
 }
 
@@ -893,5 +934,309 @@ func TestCreditText(t *testing.T) {
 		if !strings.Contains(creditLine, name) {
 			t.Fatalf("the credit line lost %s", name)
 		}
+	}
+}
+
+func TestSortedCarriesMovedGroups(t *testing.T) {
+	raw, err := json.Marshal(Sorted{Moved: []string{}, Removed: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"moved_groups":[]`) || !strings.Contains(string(raw), `"removed_spaces":[]`) {
+		t.Fatalf("sorted = %s", raw)
+	}
+	var schema struct {
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal([]byte(sortSchema), &schema); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(schema.Required, ",") != "placements,renames,moves" {
+		t.Fatalf("required = %v", schema.Required)
+	}
+	if !strings.Contains(sidebarLevels, "never names a space") {
+		t.Fatalf("levels = %s", sidebarLevels)
+	}
+}
+
+func TestDownloadCommands(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/clip.mp4" {
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Write([]byte("video"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html></html>"))
+	}))
+	defer server.Close()
+	folder := t.TempDir()
+	run := func(args ...string) (string, error) {
+		var out strings.Builder
+		command := NewDownloadCommand()
+		command.SetArgs(append(args, "--json"))
+		AddFlags(command)
+		command.SetOut(&out)
+		command.SetErr(io.Discard)
+		err := command.Execute()
+		return out.String(), err
+	}
+	for _, name := range []string{"clip.mp4", "clip-1.mp4"} {
+		out, err := run("create", server.URL+"/clip.mp4?s=1", "--out", folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var made Download
+		if err := json.Unmarshal([]byte(out), &made); err != nil {
+			t.Fatalf("%v in %s", err, out)
+		}
+		if made.Path != filepath.Join(folder, name) || made.Source != DownloadDirect || made.Bytes != 5 || made.Title != strings.TrimSuffix(name, ".mp4") {
+			t.Fatalf("download = %+v", made)
+		}
+	}
+	if _, err := run("create", server.URL+"/watch", "--out", folder); cli.ExitCode(err) != cli.ExitRefused {
+		t.Fatalf("a page without yt-dlp must be refused, got %v", err)
+	}
+	if _, err := run("create", "about:blank", "--out", folder); cli.ExitCode(err) != cli.ExitRejected {
+		t.Fatalf("an address that is not http must be rejected, got %v", err)
+	}
+}
+
+func TestActionWatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	run := func(args ...string) (string, error) {
+		var out strings.Builder
+		command := NewActionCommand()
+		command.SetArgs(append(args, "--json"))
+		AddFlags(command)
+		command.SetOut(&out)
+		command.SetErr(io.Discard)
+		err := command.Execute()
+		return out.String(), err
+	}
+	page := "https://git.example.test/pulls/review-requested"
+	if _, err := run("create", "Reviews", "--watch", page); cli.ExitCode(err) != cli.ExitRejected {
+		t.Fatalf("--watch without --workspace must be rejected, got %v", err)
+	}
+	if _, err := run("create", "Reviews", "--watch", "about:blank", "--workspace", "w1"); cli.ExitCode(err) != cli.ExitRejected {
+		t.Fatalf("a page that is not http must be rejected, got %v", err)
+	}
+	if _, err := run("create", "Reviews", "--watch", page, "--workspace", "w1"); err == nil {
+		t.Fatal("a page cannot be read while the browser is not running")
+	}
+	if key := watchKey(page + "?q=is:open"); key != "page.git.example.test.pulls.review-requested.q.is.open" {
+		t.Fatalf("key = %s", key)
+	}
+	if pageMoved(page, page+"/?page=2") || pageMoved(page, "https://git.example.test/pulls/reviews") {
+		t.Fatal("a page that stays on its site with no way back in the address has not moved")
+	}
+	if !pageMoved(page, "https://git.example.test/login?return_to=https%3A%2F%2Fgit.example.test%2Fpulls%2Freview-requested") || !pageMoved(page, "https://login.example.test/") {
+		t.Fatal("a sign in page is another page")
+	}
+	out, err := run("create", "Reviews", "--workspace", "w1", "--trigger", "interval")
+	if err != nil {
+		t.Fatal(err)
+	}
+	made := Action{}
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatalf("%v in %s", err, out)
+	}
+	ids := []string{made.Nodes[0].ID}
+	for _, args := range [][]string{
+		{"--kind", "transformer", "--code", `return data.items`},
+		{"--node", NodeAttention, "--input", `{"title":"Reviews"}`},
+		{"--node", NodeBadge},
+	} {
+		out, err := run(append([]string{"node", "create", made.ID}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		placed := ActionNode{}
+		if err := json.Unmarshal([]byte(out), &placed); err != nil {
+			t.Fatalf("%v in %s", err, out)
+		}
+		if _, err := run("link", "create", made.ID, ids[len(ids)-1], placed.ID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, placed.ID)
+	}
+	pull := func(number string) string { return "https://git.example.test/acme/platform/pull/" + number }
+	send := func(items string) TriggerResult {
+		t.Helper()
+		out, err := run("run", "interval", "--action", made.ID, "--data", `{"items":`+items+`}`)
+		result := TriggerResult{}
+		if err != nil || json.Unmarshal([]byte(out), &result) != nil || len(result.Runs) != 1 || result.Runs[0].Status != RunSucceeded {
+			t.Fatalf("run = %s, %v", out, err)
+		}
+		return result
+	}
+	pages := func() []GroupPage {
+		t.Helper()
+		store, err := GetGroups()
+		if err != nil || len(store.Groups) != 1 || store.Groups[0].Title != "Reviews" || store.SpaceOf(store.Groups[0].SpaceID).Name != SpaceAttention {
+			t.Fatalf("groups = %+v, %v", store, err)
+		}
+		return store.Groups[0].Sections[0].Pages
+	}
+	badge := func() int {
+		store, _ := GetLive()
+		return store.Badges["w1"][made.ID]
+	}
+	result := send(`[{"url":"` + pull("1") + `","title":"One"},{"url":"` + pull("2") + `","title":"Two"}]`)
+	if len(result.Effects) != 2 || result.Effects[0]["kind"] != EffectAttention || result.Effects[1]["kind"] != EffectBadge || badge() != 2 {
+		t.Fatalf("effects = %+v, badge %d", result.Effects, badge())
+	}
+	send(`[{"url":"` + pull("3") + `","title":"Three"},{"url":"` + pull("2") + `","title":"Two","seen":true}]`)
+	listed := pages()
+	if len(listed) != 3 || listed[0].URL != pull("3") || listed[1].URL != pull("2") || listed[1].SeenAt == "" || listed[2].URL != pull("1") || listed[2].HandledAt == "" || badge() != 1 {
+		t.Fatalf("pages = %+v, badge %d", listed, badge())
+	}
+	send(`[{"url":"` + pull("1") + `","title":"One"}]`)
+	listed = pages()
+	if len(listed) != 3 || listed[0].URL != pull("1") || listed[0].HandledAt != "" || listed[1].HandledAt == "" || listed[2].HandledAt == "" || badge() != 1 {
+		t.Fatalf("an item that comes back waits again: %+v, badge %d", listed, badge())
+	}
+}
+
+func TestWatchRows(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	pull := map[string]any{"url": "https://git.example.test/acme/platform/pull/1", "title": "One"}
+	if !rowsFormed(nil) || !rowsFormed([]map[string]any{pull}) {
+		t.Fatal("no rows and whole rows are formed")
+	}
+	if rowsFormed([]map[string]any{{"url": "", "title": "One"}}) || rowsFormed([]map[string]any{{"url": "javascript:void(0)", "title": "One"}}) || rowsFormed([]map[string]any{pull, {"url": "", "title": ""}, {"url": "", "title": ""}}) {
+		t.Fatal("rows without a link or a title are not formed")
+	}
+	written := watchSelectors{Row: `li[data-id]`, URL: `a[data-testid="title"]@href`, Title: "a"}
+	if err := checkNodeCode("transformer", written.code()); err != nil {
+		t.Fatal(err)
+	}
+	action := Action{ID: "a1", Name: "Reviews", Status: ActionActive, Nodes: []ActionNode{{ID: "6f1c0b1e-8a55-4a3e-9d0b-2f4f6f0c9a11", Node: NodeTrigger, Name: "On an interval", Input: map[string]any{"trigger": TriggerInterval}}}}
+	root, _ := actionsDir()
+	if err := putActionFiles(root, action); err != nil {
+		t.Fatal(err)
+	}
+	host := &actionHost{action: action}
+	if err := host.putNodeAttention(&host.action.Nodes[0], "the selectors read no item"); err != nil {
+		t.Fatal(err)
+	}
+	flagged, err := GetAction("a1")
+	if err != nil || flagged.Nodes[0].Attention == "" || len(flagged.Problems) == 0 || !strings.Contains(flagged.Problems[0], "needs attention") {
+		t.Fatalf("flagged = %+v, %v", flagged, err)
+	}
+	if err := host.putNodeAttention(&host.action.Nodes[0], ""); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, _ := GetAction("a1"); cleared.Nodes[0].Attention != "" {
+		t.Fatalf("cleared = %+v", cleared)
+	}
+}
+
+func TestPutAttention(t *testing.T) {
+	store := GroupStore{Groups: []Group{}, Spaces: []Space{{ID: "s1", Name: "Work", Workspace: "w1"}}}
+	pull := func(repo, number string) string { return "https://git.example.test/acme/" + repo + "/pull/" + number }
+	_, waiting, unseen := store.PutAttention("w1", "Reviews", []AttentionItem{
+		{URL: pull("api", "1"), Title: "One", Section: "api"},
+		{URL: pull("web", "2"), Title: "Two", Section: "web"},
+		{URL: pull("api", "3"), Title: "Three", Section: "api"},
+	})
+	reviews := store.Groups[0]
+	if waiting != 3 || unseen != 3 || len(reviews.Sections) != 2 || reviews.Sections[0].Label != "api" || len(reviews.Sections[0].Pages) != 2 || reviews.Sections[1].Label != "web" {
+		t.Fatalf("reviews = %+v", reviews)
+	}
+	if store.DefaultSpace("w1").ID != "s1" {
+		t.Fatal("the Attention space must not become the workspace's first space")
+	}
+	_, waiting, _ = store.PutAttention("w1", "Notifications", []AttentionItem{
+		{URL: pull("api", "1") + "?notification_referrer_id=n1#issuecomment-9", Title: "One", Section: "api"},
+		{URL: pull("docs", "7"), Title: "Seven", Section: "docs"},
+		{URL: pull("docs", "7") + "#discussion", Title: "Seven", Section: "docs"},
+	})
+	if notes := store.Groups[1]; waiting != 1 || len(notes.Sections) != 1 || notes.Sections[0].Label != "docs" || len(notes.Sections[0].Pages) != 1 {
+		t.Fatalf("an item another Attention group lists must not be listed twice: %+v", notes)
+	}
+	api := reviews.Sections[0].ID
+	_, waiting, _ = store.PutAttention("w1", "Reviews", []AttentionItem{{URL: pull("web", "2"), Title: "Two", Section: "web"}})
+	reviews = store.Groups[0]
+	if waiting != 1 || reviews.Sections[0].Label != "web" || reviews.Sections[1].Label != "api" || reviews.Sections[1].ID != api || reviews.Sections[1].Pages[0].HandledAt == "" {
+		t.Fatalf("a section with nothing waiting goes last and keeps its id: %+v", reviews)
+	}
+	store.PutAttention("w1", "Reviews", []AttentionItem{
+		{URL: pull("api", "3"), Title: "Three", Section: "api"},
+		{URL: pull("web", "2"), Title: "Two", Section: "web"},
+		{URL: pull("api", "1"), Title: "One", Section: "api"},
+	})
+	store.PutAttention("w1", "Reviews", []AttentionItem{
+		{URL: pull("api", "1"), Title: "One", Section: "api"},
+		{URL: pull("api", "4"), Title: "Four", Section: "api"},
+		{URL: pull("api", "3"), Title: "Three", Section: "api"},
+		{URL: pull("web", "2"), Title: "Two", Section: "web"},
+	})
+	reviews = store.Groups[0]
+	if pages := reviews.Sections[1].Pages; reviews.Sections[0].Label != "web" || len(pages) != 3 || pages[0].Title != "Four" || pages[1].Title != "One" || pages[2].Title != "Three" {
+		t.Fatalf("sections and pages keep the order they have, new items first: %+v", reviews)
+	}
+}
+
+func TestPutAttentionEarlierGroupKeeps(t *testing.T) {
+	store := GroupStore{Groups: []Group{}, Spaces: []Space{}}
+	pull := "https://git.example.test/acme/api/pull/1"
+	store.PutAttention("w1", "Reviews", nil)
+	store.PutAttention("w1", "Notifications", []AttentionItem{{URL: pull + "?notification_referrer_id=n1", Title: "One", Section: "api"}})
+	_, waiting, _ := store.PutAttention("w1", "Reviews", []AttentionItem{{URL: pull, Title: "One", Section: "api"}})
+	if waiting != 1 {
+		t.Fatalf("the earlier group lists an item a later group holds, got %d", waiting)
+	}
+	_, waiting, _ = store.PutAttention("w1", "Notifications", []AttentionItem{{URL: pull + "?notification_referrer_id=n1", Title: "One", Section: "api"}})
+	if waiting != 0 || len(store.Groups[1].Sections) != 0 {
+		t.Fatalf("the later group lets it go without history: %+v", store.Groups[1])
+	}
+}
+
+func TestWatchLearned(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := putCatalogueNode(CatalogueNode{Key: watchKey("https://git.example.test/notifications"), Kind: "transformer", Code: "return []", Version: &NodeVersion{Selector: "meta@content"}}); err != nil {
+		t.Fatal(err)
+	}
+	own := "https://git.tenant.test/notifications?query=reason%3Aapproval-requested"
+	found, err := getWatchLearned(own, watchKey(own))
+	if err != nil || found == nil || found.Key != "page.git.example.test.notifications" {
+		t.Fatalf("the same page on another host lends its selectors, got %+v, %v", found, err)
+	}
+	if found, _ := getWatchLearned("https://git.tenant.test/pulls", watchKey("https://git.tenant.test/pulls")); found != nil {
+		t.Fatalf("another page lends nothing, got %+v", found)
+	}
+}
+
+func TestPutAttentionHandledElsewhere(t *testing.T) {
+	store := GroupStore{Groups: []Group{}, Spaces: []Space{}}
+	pull := "https://git.example.test/acme/api/pull/2"
+	note := []AttentionItem{{URL: pull + "?notification_referrer_id=n2", Title: "Two", Section: "api"}}
+	store.PutAttention("w1", "Reviews", nil)
+	store.PutAttention("w1", "Notifications", note)
+	store.Groups[1].Sections[0].Pages[0].AddedAt = "2026-11-01T00:00:00Z"
+	store.PutAttention("w1", "Reviews", []AttentionItem{{URL: pull, Title: "Two", Section: "api"}})
+	store.PutAttention("w1", "Reviews", nil)
+	if store.Groups[0].Sections[0].Pages[0].HandledAt == "" {
+		t.Fatal("a review no longer requested is handled")
+	}
+	_, waiting, _ := store.PutAttention("w1", "Notifications", note)
+	if waiting != 0 || store.Groups[1].Sections[0].Pages[0].HandledAt == "" {
+		t.Fatalf("a notification of an item handled in another group is handled too: %+v", store.Groups[1])
+	}
+}
+
+func TestWatchSelectorsDone(t *testing.T) {
+	plain := watchSelectors{Row: "li", URL: "a@href", Title: "a"}
+	if plain.code() != `return query(input.url, {row: "li", url: "a@href", title: "a"})` {
+		t.Fatalf("code = %s", plain.code())
+	}
+	done := watchSelectors{Row: "li", URL: "a@href", Title: "a", Done: `script[data-target="react-app.embeddedData"]`, Pattern: `"state":"(MERGED|CLOSED)"`}
+	if err := checkNodeCode(string(graph.KindTransformer), done.code()); err != nil {
+		t.Fatalf("%v\n%s", err, done.code())
+	}
+	if !strings.Contains(done.code(), `len(read(row.url, {row: "script[data-target=\"react-app.embeddedData\"]"}, "\"state\":\"(MERGED|CLOSED)\"")) == 0`) {
+		t.Fatalf("code = %s", done.code())
 	}
 }

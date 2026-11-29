@@ -1,6 +1,7 @@
 package slyb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ const (
 	TriggerTabSelected  = "tab.selected"
 	TriggerPageLoaded   = "page.loaded"
 	TriggerPageOutside  = "page.outside"
+	TriggerPageChanged  = "page.changed"
 	TriggerInterval     = "interval"
 	TriggerOrganizeDone = "organize.done"
 
@@ -46,12 +48,18 @@ const (
 	NodeEventEmit   = "event.emit"
 	NodeGroupLoose  = "group.loose"
 	NodeGroupOrder  = "group.order"
+	NodePageClick   = "page.click"
+	NodeAttention   = "attention.put"
+	NodeBadge       = "badge.put"
 
-	EffectPlace = "place"
-	EffectGroup = "group"
-	EffectOrder = "order"
-	EffectLive  = "live"
-	EffectEmit  = "emit"
+	EffectPlace     = "place"
+	EffectGroup     = "group"
+	EffectOrder     = "order"
+	EffectLive      = "live"
+	EffectEmit      = "emit"
+	EffectClick     = "click"
+	EffectAttention = "attention"
+	EffectBadge     = "badge"
 
 	RunSucceeded = "succeeded"
 	RunFailed    = "failed"
@@ -61,10 +69,12 @@ const (
 
 	actionRunsKept = 20
 	actionEmitMax  = 4
-	actionFocusGap = 30 * time.Second
+	actionFocusGap = 10 * time.Second
+
+	actionCodeTimeout = time.Minute
 )
 
-var Triggers = []string{TriggerTabOpened, TriggerTabClosed, TriggerTabSelected, TriggerPageLoaded, TriggerPageOutside, TriggerInterval, TriggerOrganizeDone}
+var Triggers = []string{TriggerTabOpened, TriggerTabClosed, TriggerTabSelected, TriggerPageLoaded, TriggerPageOutside, TriggerPageChanged, TriggerInterval, TriggerOrganizeDone}
 
 type ActionScope struct {
 	Kind    string `json:"kind"`
@@ -77,6 +87,11 @@ type NodePosition struct {
 	Y float64 `json:"y"`
 }
 
+type NodeVersion struct {
+	Selector string `json:"selector"`
+	Value    string `json:"value"`
+}
+
 type CatalogueNode struct {
 	Key         string         `json:"key"`
 	Name        string         `json:"name"`
@@ -86,16 +101,18 @@ type CatalogueNode struct {
 	Code        string         `json:"code,omitempty"`
 	InputSchema map[string]any `json:"input_schema,omitempty"`
 	LinksSchema map[string]any `json:"links_schema,omitempty"`
+	Version     *NodeVersion   `json:"version,omitempty"`
 }
 
 type ActionNode struct {
-	ID       string         `json:"id"`
-	Node     string         `json:"node,omitempty"`
-	Name     string         `json:"name"`
-	Kind     string         `json:"kind,omitempty"`
-	Code     string         `json:"code,omitempty"`
-	Input    map[string]any `json:"input,omitempty"`
-	Position *NodePosition  `json:"position,omitempty"`
+	ID        string         `json:"id"`
+	Node      string         `json:"node,omitempty"`
+	Name      string         `json:"name"`
+	Kind      string         `json:"kind,omitempty"`
+	Code      string         `json:"code,omitempty"`
+	Input     map[string]any `json:"input,omitempty"`
+	Position  *NodePosition  `json:"position,omitempty"`
+	Attention string         `json:"attention,omitempty"`
 }
 
 type ActionLink struct {
@@ -196,7 +213,7 @@ var builtinNodes = []CatalogueNode{
 		"section": schemaText("The section path inside the group", false),
 	}},
 	{Key: NodePageContent, Name: "Scrape the page", Kind: string(graph.KindTransformer), Icon: "document", Description: "Reads the text of the open tab the event is about.", Code: "return content(data.id)"},
-	{Key: NodeGitHubItems, Name: "GitHub pull requests and issues", Kind: string(graph.KindTransformer), Icon: "github", Description: "Lists the open pull requests and issues of a repository with gh.", Code: "return github(input.repo, \"pr\") + github(input.repo, \"issue\")", InputSchema: map[string]any{
+	{Key: NodeGitHubItems, Name: "GitHub pull requests and issues", Kind: string(graph.KindTransformer), Icon: "github", Description: "Lists the open pull requests and issues of a GitHub repository, read in the browser.", Code: "return github(input.repo, \"pr\") + github(input.repo, \"issue\")", InputSchema: map[string]any{
 		"repo": schemaText("The repository as owner/name", true),
 	}},
 	{Key: NodeLivePut, Name: "Show as live", Kind: string(graph.KindAction), Icon: "notification", Description: "Shows the items it receives as the count and the subpages of a live page.", Code: "return live(input.url, len(data), data)", InputSchema: map[string]any{
@@ -214,6 +231,14 @@ var builtinNodes = []CatalogueNode{
 	{Key: NodeGroupOrder, Name: "Order a group", Kind: string(graph.KindAction), Icon: "sort", Description: "Orders the pages of a group by the list of addresses it receives.", Code: "return order(input.group, data)", InputSchema: map[string]any{
 		"group": schemaText("The id of the group to order", true),
 	}},
+	{Key: NodePageClick, Name: "Click on the page", Kind: string(graph.KindAction), Icon: "bolt", Description: "Clicks what a selector matches on a page the workspace holds open.", Code: "return click(input.url, input.selector)", InputSchema: map[string]any{
+		"url":      schemaText("The page to click on", true),
+		"selector": schemaText("The css selector of what to click", true),
+	}},
+	{Key: NodeAttention, Name: "Show in Attention", Kind: string(graph.KindAction), Icon: "notification", Description: "Lists the items it receives in a group of the workspace's Attention space; an item no longer received stays last as history.", Code: "return attention(input.title, data)", InputSchema: map[string]any{
+		"title": schemaText("The title of the group", true),
+	}},
+	{Key: NodeBadge, Name: "Badge the workspace", Kind: string(graph.KindAction), Icon: "notification", Description: "Shows how many items wait unseen on the workspace's icon.", Code: "return badge(data.unseen)"},
 }
 
 func actionsDir() (string, error) {
@@ -490,6 +515,11 @@ func (action Action) getProblems(catalogue map[string]CatalogueNode) []string {
 	}
 	problems := []string{}
 	seen := map[string]bool{}
+	for _, placed := range action.Nodes {
+		if placed.Attention != "" {
+			problems = append(problems, fmt.Sprintf("node %s needs attention: %s", placed.Name, placed.Attention))
+		}
+	}
 	for _, trigger := range triggers {
 		built, err := action.getGraph(catalogue, trigger)
 		if err == nil {
@@ -505,6 +535,7 @@ func (action Action) getProblems(catalogue map[string]CatalogueNode) []string {
 
 type actionHost struct {
 	ctx     context.Context
+	dry     bool
 	action  Action
 	data    map[string]any
 	titles  map[string]string
@@ -574,11 +605,13 @@ func (host *actionHost) effect(kind string, fields map[string]any) (tengo.Object
 	return toObject(fields)
 }
 
-func (host *actionHost) helpers() script.Helpers {
+var actionStores sync.Mutex
+
+func (host *actionHost) helpers(placed *ActionNode) script.Helpers {
 	locked := func(fn script.Fn) script.Fn {
 		return func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
-			host.mu.Lock()
-			defer host.mu.Unlock()
+			actionStores.Lock()
+			defer actionStores.Unlock()
 			return fn(ctx, args...)
 		}
 	}
@@ -608,12 +641,39 @@ func (host *actionHost) helpers() script.Helpers {
 			}
 			return toObject(content)
 		}},
-		{Name: "github", Signature: "github(repo string, kind string) => array", Group: "sources", Description: "The open pull requests (kind pr) or issues (kind issue) of a repository, read with gh.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+		{Name: "query", Signature: "query(url string, selectors map) => array", Group: "browser", Description: "The rows of a page the workspace holds open in the background, reloaded and read with css selectors: row matches each item, every other key is a selector inside the row and becomes a field, its text or with selector@attribute that attribute.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+			address := textArg(args, 0)
+			selectors := map[string]any{}
+			if len(args) > 1 {
+				selectors, _ = script.ToGo(args[1]).(map[string]any)
+			}
+			rows, err := host.getRows(ctx, placed, address, selectors)
+			if err != nil {
+				return nil, err
+			}
+			return toObject(rows)
+		}},
+		{Name: "read", Signature: "read(url string, selectors map, pattern string) => array", Group: "browser", Description: "The rows of a page read without opening it: the browser fetches it with the workspace's login through a tab of the same site and reads it with css selectors as query does, keeping only rows whose text matches pattern when one is given. A read is kept five minutes, or until the page is used in a tab.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+			address := textArg(args, 0)
+			selectors := map[string]any{}
+			if len(args) > 1 {
+				selectors, _ = script.ToGo(args[1]).(map[string]any)
+			}
+			read, err := getPage(ctx, "page.fetch", map[string]any{"url": address, "space": host.workspace(), "selectors": selectors, "pattern": textArg(args, 2)})
+			if err == nil && read.Status >= 400 {
+				err = fmt.Errorf("%s answered %d", address, read.Status)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return toObject(read.Rows)
+		}},
+		{Name: "github", Signature: "github(repo string, kind string) => array", Group: "sources", Description: "The open pull requests (kind pr) or issues (kind issue) of a GitHub repository, read in the browser with the workspace's login.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
 			kind := textArg(args, 1)
 			if kind != "pr" && kind != "issue" {
 				return nil, fmt.Errorf("github takes the kind pr or issue")
 			}
-			items, err := getGitHubItems(ctx, textArg(args, 0), kind)
+			items, err := getGitHubItems(ctx, textArg(args, 0), kind, host.workspace())
 			if err != nil {
 				return nil, err
 			}
@@ -734,6 +794,63 @@ func (host *actionHost) helpers() script.Helpers {
 			}
 			return host.effect(EffectLive, map[string]any{"url": address, "count": count})
 		})},
+		{Name: "click", Signature: "click(url string, selector string) => object", Group: "effects", Description: "Clicks what the selector matches on a page the workspace holds open in the background.", Effect: true, Stub: map[string]any{"kind": EffectClick}, Fn: locked(func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+			address, selector := textArg(args, 0), textArg(args, 1)
+			if _, err := getPage(ctx, "page.click", map[string]any{"url": address, "space": host.workspace(), "selector": selector}); err != nil {
+				return nil, err
+			}
+			return host.effect(EffectClick, map[string]any{"url": address, "selector": selector})
+		})},
+		{Name: "attention", Signature: "attention(title string, items array) => object", Group: "effects", Description: "Lists the items, each with url, title and seen, in the group with that title in the workspace's Attention space, new ones first; an item no longer in the list stays last as history. Returns the count of items waiting and of those unseen.", Effect: true, Stub: map[string]any{"kind": EffectAttention}, Fn: locked(func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+			title, workspace := textArg(args, 0), host.workspace()
+			if title == "" || workspace == "" {
+				return nil, fmt.Errorf("attention needs a title and an action of a workspace")
+			}
+			items := []AttentionItem{}
+			if raw, err := json.Marshal(listArg(args, 1)); err == nil {
+				_ = json.Unmarshal(raw, &items)
+			}
+			store, err := GetGroups()
+			if err != nil {
+				return nil, err
+			}
+			held, _ := json.Marshal(store)
+			group, waiting, unseen := store.PutAttention(workspace, title, items)
+			placed := map[string]any{"group": group.ID, "title": group.Title, "space": group.SpaceID, "waiting": waiting, "unseen": unseen}
+			if put, _ := json.Marshal(store); !bytes.Equal(held, put) {
+				if err := PutGroups(ctx, store); err != nil {
+					return nil, err
+				}
+			}
+			return host.effect(EffectAttention, placed)
+		})},
+		{Name: "badge", Signature: "badge(count int) => object", Group: "effects", Description: "Shows the count on the icon of the action's workspace; the icon carries the sum of what its active actions set.", Effect: true, Stub: map[string]any{"kind": EffectBadge}, Fn: locked(func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+			workspace := host.workspace()
+			if workspace == "" {
+				return nil, fmt.Errorf("badge needs an action of a workspace")
+			}
+			count := 0
+			if len(args) > 0 {
+				count, _ = tengo.ToInt(args[0])
+			}
+			store, err := GetLive()
+			if err != nil {
+				return nil, err
+			}
+			if store.Badges == nil {
+				store.Badges = map[string]map[string]int{}
+			}
+			if store.Badges[workspace] == nil {
+				store.Badges[workspace] = map[string]int{}
+			}
+			if held, set := store.Badges[workspace][host.action.ID]; !set || held != count {
+				store.Badges[workspace][host.action.ID] = count
+				if err := PutLive(ctx, store); err != nil {
+					return nil, err
+				}
+			}
+			return host.effect(EffectBadge, map[string]any{"workspace": workspace, "count": count})
+		})},
 		{Name: "emit", Signature: "emit(name string, data) => object", Group: "effects", Description: "Starts every action whose trigger is the event name, with the data, once this action has finished.", Effect: true, Stub: map[string]any{"kind": EffectEmit}, Fn: locked(func(_ context.Context, args ...tengo.Object) (tengo.Object, error) {
 			name := textArg(args, 0)
 			if name == "" {
@@ -815,7 +932,7 @@ func postActionRun(ctx context.Context, action Action, catalogue map[string]Cata
 	if err != nil {
 		return finish(err)
 	}
-	host := &actionHost{ctx: ctx, action: action, data: call.Data, titles: map[string]string{}}
+	host := &actionHost{ctx: ctx, action: action, data: call.Data, dry: call.Dry, titles: map[string]string{}}
 	getTitles(call.Data, host.titles)
 	nodes := map[uuid.UUID]graph.Node{}
 	parents := map[uuid.UUID][]uuid.UUID{}
@@ -856,10 +973,11 @@ func postActionRun(ctx context.Context, action Action, catalogue map[string]Cata
 		inputs[id] = shaped
 		return shaped
 	}
-	nctx := node.Context{Context: ctx, Helpers: host.helpers(), Dry: call.Dry}
+	nctx := node.Context{Context: ctx, Helpers: host.helpers(nil), Dry: call.Dry, CodeTimeout: actionCodeTimeout}
 	runner := func(runCtx context.Context, made graph.Node, entry *exec.ExecutionNode, data any) error {
 		scoped := nctx
 		scoped.Context = runCtx
+		scoped.Helpers = host.helpers(host.action.Node(made.ID.String()))
 		result, err := node.Run(scoped, *entry, made, shape(made.ID, data), nil)
 		if result != nil {
 			entry.Result, entry.Error, entry.Trace = result.Result, result.Error, result.Trace
@@ -1039,11 +1157,24 @@ func PostTrigger(ctx context.Context, call TriggerCall) (TriggerResult, error) {
 			return result, err
 		}
 	}
+	started := []Action{}
 	for _, action := range actions {
-		if !action.starts(call) {
-			continue
+		if action.starts(call) {
+			started = append(started, action)
 		}
-		run, emitted := postActionRun(ctx, action, catalogue, call)
+	}
+	runs, emits := make([]ActionRun, len(started)), make([][]TriggerCall, len(started))
+	var running sync.WaitGroup
+	for at, action := range started {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			runs[at], emits[at] = postActionRun(ctx, action, catalogue, call)
+		}()
+	}
+	running.Wait()
+	for at := range started {
+		run, emitted := runs[at], emits[at]
 		if !call.Silent && !call.Dry {
 			if err := putActionRun(run); err != nil {
 				return result, err
@@ -1117,10 +1248,353 @@ func checkNodeCode(kind, code string) error {
 		return cli.Rejected("a "+kind+" node carries no code", "")
 	}
 	host := &actionHost{data: map[string]any{}, titles: map[string]string{}}
-	if problem := node.ValidateCode(node.Context{Context: context.Background(), Helpers: host.helpers()}, code, graph.Kind(kind)); problem != nil {
+	if problem := node.ValidateCode(node.Context{Context: context.Background(), Helpers: host.helpers(nil)}, code, graph.Kind(kind)); problem != nil {
 		return cli.Rejected(fmt.Sprintf("the code does not compile, line %d: %s", problem.Position.Line, problem.Message), "")
 	}
 	return nil
+}
+
+type pageRead struct {
+	URL     string           `json:"url"`
+	Status  int              `json:"status"`
+	Version string           `json:"version"`
+	Title   string           `json:"title"`
+	HTML    string           `json:"html"`
+	Rows    []map[string]any `json:"rows"`
+}
+
+func pageMoved(asked, opened string) bool {
+	from, err := url.Parse(asked)
+	if err != nil {
+		return false
+	}
+	to, err := url.Parse(opened)
+	if err != nil || !strings.EqualFold(from.Hostname(), to.Hostname()) {
+		return true
+	}
+	path := strings.TrimRight(from.Path, "/")
+	if path == "" || path == strings.TrimRight(to.Path, "/") {
+		return false
+	}
+	query, _ := url.QueryUnescape(to.RawQuery)
+	return strings.Contains(query, path)
+}
+
+func getPage(ctx context.Context, method string, params map[string]any) (pageRead, error) {
+	read := pageRead{}
+	if err := CallInto(ctx, method, params, &read); err != nil {
+		return read, err
+	}
+	if asked, _ := params["url"].(string); pageMoved(asked, read.URL) {
+		return read, fmt.Errorf("%s opened as %s; sign in to it in this workspace", asked, read.URL)
+	}
+	return read, nil
+}
+
+const watchEvery = 1
+
+const watchSchema = `{"type":"object","properties":{"row":{"type":"string"},"url":{"type":"string"},"title":{"type":"string"},"version":{"type":"string"}},"required":["row","url","title","version"],"additionalProperties":false}`
+
+const watchSeen = "open := {}\nfor tab in tabs() {\n  if tab.loaded { open[tab.url] = true }\n}\nitems := []\nfor item in data {\n  items = append(items, {url: item.url, title: item.title, section: item.section, seen: !is_undefined(open[item.url])})\n}\nreturn items"
+
+const watchSection = "items := []\nfor item in data {\n  parts := text.split(item.url, \"/\")\n  section := \"\"\n  if len(parts) > 4 { section = parts[4] }\n  items = append(items, {url: item.url, title: item.title, section: section})\n}\nreturn items"
+
+type watchSelectors struct {
+	Row     string `json:"row"`
+	URL     string `json:"url"`
+	Title   string `json:"title"`
+	Version string `json:"version"`
+	Done    string `json:"done"`
+	Pattern string `json:"pattern"`
+}
+
+func (written watchSelectors) code() string {
+	listed := fmt.Sprintf("query(input.url, {row: %q, url: %q, title: %q})", written.Row, written.URL, written.Title)
+	if written.Done == "" {
+		return "return " + listed
+	}
+	return fmt.Sprintf("items := []\nfor row in %s {\n  if len(read(row.url, {row: %q}, %q)) == 0 { items = append(items, row) }\n}\nreturn items", listed, written.Done, written.Pattern)
+}
+
+func watchKey(address string) string {
+	slug := strings.Map(func(char rune) rune {
+		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') || char == '-' {
+			return char
+		}
+		return '.'
+	}, strings.ToLower(trimURL(address)))
+	return "page." + strings.Join(strings.FieldsFunc(slug, func(char rune) bool { return char == '.' }), ".")
+}
+
+func getFormedRows(rows []map[string]any) []map[string]any {
+	formed := []map[string]any{}
+	for _, row := range rows {
+		whole := true
+		for _, value := range row {
+			if text, _ := value.(string); strings.TrimSpace(text) == "" {
+				whole = false
+			}
+		}
+		if address, held := row["url"].(string); held && !strings.HasPrefix(address, "http") {
+			whole = false
+		}
+		if whole {
+			formed = append(formed, row)
+		}
+	}
+	return formed
+}
+
+func rowsFormed(rows []map[string]any) bool {
+	return len(getFormedRows(rows))*2 >= len(rows)
+}
+
+func putCatalogueNode(entry CatalogueNode) error {
+	root, err := actionsDir()
+	if err != nil {
+		return err
+	}
+	return writeJSONFile(filepath.Join(root, "catalogue", entry.Key+".json"), entry)
+}
+
+func getWatchSelectors(ctx context.Context, address, workspace, model string) (watchSelectors, []map[string]any, string, error) {
+	written := watchSelectors{}
+	finish := step("page", "Reading the page")
+	read, err := getPage(ctx, "page.html", map[string]any{"url": address, "space": workspace})
+	finish(err)
+	if err != nil {
+		return written, nil, "", err
+	}
+	prompt := fmt.Sprintf("Below is the html of the page %s, titled %q: its meta elements, then its body with scripts, styles and images taken out. "+
+		"The page lists items the user has to act on. Write css selectors that read that list from the live page.\n\n"+
+		"row matches the element of each item in the list that still waits for the user and nothing else on the page: an item the page "+
+		"marks closed, merged, done or resolved, by an icon, a class or a label inside its element, is left out with :not(:has(...)). url is a selector inside the row of the link "+
+		"that opens the item, ending in @href. title is a selector inside the row of the element whose text is the item's title. "+
+		"version is a selector from the document root of the element that names the release, build or version of the site, ending in "+
+		"@ and the attribute that holds it, such as meta[name=\"release\"]@content; an empty string when the page names none.\n\n"+
+		"Rest the selectors on what stays when the page is rebuilt: ids, data attributes, aria attributes, roles, href patterns and "+
+		"element names, before generated class names. When the page lists no item now, answer with row as an empty string.\n\n%s", address, read.Title, read.HTML)
+	finish = step("selectors", "Writing the selectors")
+	err = PostClaude(ctx, ClaudeCall{Prompt: prompt, Schema: watchSchema, Model: model}, &written)
+	finish(err)
+	if err != nil || strings.TrimSpace(written.Row) == "" {
+		return watchSelectors{Version: written.Version}, nil, "", err
+	}
+	finish = step("check", "Checking the selectors")
+	checked, err := getPage(ctx, "page.query", map[string]any{"url": address, "space": workspace, "version": written.Version, "selectors": map[string]any{"row": written.Row, "url": written.URL, "title": written.Title}})
+	if err == nil && (len(checked.Rows) == 0 || !rowsFormed(checked.Rows)) {
+		err = fmt.Errorf("the selectors written for %s read no item with a link and a title", trimURL(address))
+	}
+	finish(err)
+	if err == nil {
+		written.Done, written.Pattern = getDoneSelector(ctx, workspace, model, checked.Rows)
+	}
+	return written, checked.Rows, checked.Version, err
+}
+
+const doneSchema = `{"type":"object","properties":{"done":{"type":"string"},"pattern":{"type":"string"},"verdicts":{"type":"array","items":{"type":"boolean"}}},"required":["done","pattern","verdicts"],"additionalProperties":false}`
+
+func getDoneSelector(ctx context.Context, workspace, model string, rows []map[string]any) (string, string) {
+	finish := step("done", "Learning when an item is done")
+	var pages []pageRead
+	var parts []string
+	for _, row := range rows {
+		address, _ := row["url"].(string)
+		if address == "" || len(pages) == 3 {
+			continue
+		}
+		read, err := getPage(ctx, "page.fetch", map[string]any{"url": address, "space": workspace})
+		if err != nil || read.Status >= 400 {
+			continue
+		}
+		pages = append(pages, read)
+		parts = append(parts, fmt.Sprintf("Page %d, %s:\n%s", len(pages), address, read.HTML))
+	}
+	if len(pages) == 0 {
+		finish(fmt.Errorf("no item page could be read"))
+		return "", ""
+	}
+	prompt := "Below is the html of the pages of items a list showed the user as waiting for them, fetched with their login; scripts are " +
+		"taken out except json data scripts. The list can keep showing an item after it is finished elsewhere: a pull request merged or " +
+		"closed, a workflow run completed or cancelled, an issue closed, a deployment approved. For each page in order say in verdicts " +
+		"whether its item is finished. Write done, a css selector that matches an element on an item's page only when the item is finished, " +
+		"and pattern, a javascript regular expression the text of that element must match, or an empty string when the element alone " +
+		"says it; a json data script with pattern such as \"state\":\"(MERGED|CLOSED)\" is fine. Rest it on what stays when the page is " +
+		"rebuilt. Answer done as an empty string when the pages show no such sign.\n\n" + strings.Join(parts, "\n\n")
+	var written struct {
+		Done     string `json:"done"`
+		Pattern  string `json:"pattern"`
+		Verdicts []bool `json:"verdicts"`
+	}
+	if err := PostClaude(ctx, ClaudeCall{Prompt: prompt, Schema: doneSchema, Model: model}, &written); err != nil || strings.TrimSpace(written.Done) == "" {
+		finish(err)
+		return "", ""
+	}
+	for at, page := range pages {
+		read, err := getPage(ctx, "page.fetch", map[string]any{"url": page.URL, "space": workspace, "selectors": map[string]any{"row": written.Done}, "pattern": written.Pattern})
+		if err != nil || at >= len(written.Verdicts) || (len(read.Rows) > 0) != written.Verdicts[at] {
+			finish(fmt.Errorf("the done selector disagrees with page %d", at+1))
+			return "", ""
+		}
+	}
+	finish(nil)
+	return written.Done, written.Pattern
+}
+
+func (host *actionHost) putNodeAttention(placed *ActionNode, message string) error {
+	if placed == nil || placed.Attention == message {
+		return nil
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	placed.Attention = message
+	root, err := actionsDir()
+	if err != nil {
+		return err
+	}
+	return putActionFiles(root, host.action)
+}
+
+func (host *actionHost) getRows(ctx context.Context, placed *ActionNode, address string, selectors map[string]any) ([]map[string]any, error) {
+	workspace := host.workspace()
+	entry := CatalogueNode{}
+	if placed != nil && placed.Node != "" && !host.dry {
+		catalogue, err := GetCatalogue()
+		if err != nil {
+			return nil, err
+		}
+		entry = catalogue[placed.Node]
+	}
+	params := map[string]any{"url": address, "space": workspace, "selectors": selectors}
+	if entry.Version != nil {
+		params["version"] = entry.Version.Selector
+	}
+	read, err := getPage(ctx, "page.query", params)
+	if err != nil || entry.Version == nil {
+		return read.Rows, err
+	}
+	kept := func(rows []map[string]any, version string, rewritten bool) ([]map[string]any, error) {
+		if rewritten || entry.Version.Value != version {
+			entry.Version.Value = version
+			if err := putCatalogueNode(entry); err != nil {
+				return nil, err
+			}
+		}
+		return rows, host.putNodeAttention(placed, "")
+	}
+	whole := getFormedRows(read.Rows)
+	if (len(whole) > 0 && rowsFormed(read.Rows)) || (len(whole) == 0 && (read.Version == "" || read.Version == entry.Version.Value)) {
+		return kept(whole, read.Version, false)
+	}
+	written, rows, version, err := getWatchSelectors(ctx, address, workspace, "")
+	if err == nil && written.Row == "" {
+		if len(whole) == 0 {
+			return kept(whole, read.Version, false)
+		}
+		err = fmt.Errorf("%s shows items its selectors no longer read, and none to learn them anew from", trimURL(address))
+	}
+	if err != nil {
+		_ = host.putNodeAttention(placed, err.Error())
+		return nil, err
+	}
+	entry.Code, entry.Version.Selector = written.code(), written.Version
+	return kept(rows, version, true)
+}
+
+func getWatchLearned(address, own string) (*CatalogueNode, error) {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return nil, nil
+	}
+	path := strings.TrimPrefix(watchKey("https://"+parsed.Host+parsed.Path), watchKey("https://"+parsed.Host))
+	catalogue, err := GetCatalogue()
+	if err != nil || path == "" {
+		return nil, err
+	}
+	keys := []string{}
+	for key, entry := range catalogue {
+		if key != own && entry.Version != nil && strings.HasSuffix(key, path) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	sort.Strings(keys)
+	found := catalogue[keys[0]]
+	return &found, nil
+}
+
+func postActionWatch(cmd *cobra.Command, name, address, workspace, model string) error {
+	ctx := cmd.Context()
+	written, rows, version, err := getWatchSelectors(ctx, address, workspace, model)
+	if err != nil {
+		return err
+	}
+	key := watchKey(address)
+	code, label, borrowed := written.code(), written.Version, ""
+	if written.Row == "" {
+		learned, err := getWatchLearned(address, key)
+		if err != nil {
+			return err
+		}
+		if learned == nil {
+			return cli.Rejected("the page lists nothing now, so its rows cannot be learned", "run it again when "+address+" shows an item")
+		}
+		read, err := getPage(ctx, "page.query", map[string]any{"url": address, "space": workspace, "version": learned.Version.Selector, "selectors": map[string]any{"row": "slyb-no-row"}})
+		if err != nil {
+			return err
+		}
+		code, label, version, borrowed = learned.Code, learned.Version.Selector, read.Version, learned.Key
+	}
+	if err := checkNodeCode(string(graph.KindTransformer), code); err != nil {
+		return err
+	}
+	if err := putCatalogueNode(CatalogueNode{Key: key, Name: name, Kind: string(graph.KindTransformer), Icon: "document", Description: "Reads the items listed on " + trimURL(address) + " with css selectors.", Code: code, Version: &NodeVersion{Selector: label, Value: version}, InputSchema: map[string]any{
+		"url": schemaText("The page that lists the items", true),
+	}}); err != nil {
+		return err
+	}
+	actions, err := GetActions()
+	if err != nil {
+		return err
+	}
+	var watching *Action
+	for i := range actions {
+		if actions[i].Scope.Kind == ScopeWorkspace && actions[i].Scope.ID == workspace && actions[i].NodeOf(key) != nil {
+			watching = &actions[i]
+		}
+	}
+	if watching == nil {
+		timer, changed, page, split, seen, shown, counted := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+		object := string(graph.LinkTypeObject)
+		watching = &Action{ID: newID(), Name: name, Status: ActionActive, Scope: ActionScope{Kind: ScopeWorkspace, ID: workspace}, CreatedAt: now(),
+			Nodes: []ActionNode{
+				{ID: timer, Node: NodeTrigger, Name: "On an interval", Input: map[string]any{"trigger": TriggerInterval, "every": float64(watchEvery)}, Position: &NodePosition{X: 0, Y: 0}},
+				{ID: changed, Node: NodeTrigger, Name: "When the page changes", Input: map[string]any{"trigger": TriggerPageChanged, "url": address}, Position: &NodePosition{X: 0, Y: 140}},
+				{ID: page, Node: key, Name: name, Input: map[string]any{"url": address}, Position: &NodePosition{X: 280, Y: 70}},
+				{ID: split, Name: "A section per project", Kind: string(graph.KindTransformer), Code: watchSection, Position: &NodePosition{X: 560, Y: 0}},
+				{ID: seen, Name: "Seen when its page is open", Kind: string(graph.KindTransformer), Code: watchSeen, Position: &NodePosition{X: 840, Y: 0}},
+				{ID: shown, Node: NodeAttention, Name: "Show in Attention", Input: map[string]any{"title": name}, Position: &NodePosition{X: 1120, Y: 0}},
+				{ID: counted, Node: NodeBadge, Name: "Badge the workspace", Position: &NodePosition{X: 1400, Y: 0}},
+			},
+			Links: []ActionLink{
+				{ID: uuid.NewString(), From: timer, To: page, Type: object},
+				{ID: uuid.NewString(), From: changed, To: page, Type: object},
+				{ID: uuid.NewString(), From: page, To: split, Type: object},
+				{ID: uuid.NewString(), From: split, To: seen, Type: object},
+				{ID: uuid.NewString(), From: seen, To: shown, Type: object},
+				{ID: uuid.NewString(), From: shown, To: counted, Type: object},
+			}}
+		if err := PutAction(ctx, *watching); err != nil {
+			return err
+		}
+	}
+	result, err := PostTrigger(ctx, TriggerCall{Trigger: TriggerInterval, Action: watching.ID})
+	if err != nil {
+		return err
+	}
+	return printValue(cmd, map[string]any{"action": watching, "node": key, "selectors": written, "learned_from": borrowed, "version": version, "rows": len(rows), "runs": result.Runs, "summary": fmt.Sprintf("%s watches %s, %d items now", name, trimURL(address), len(rows))})
 }
 
 func PostActionImport() error {
@@ -1236,11 +1710,14 @@ func NewActionCommand() *cobra.Command {
 	get.Flags().StringVar(&getGroup, "group", "", "Only the actions of this group")
 	get.Flags().BoolVar(&getRuns, "runs", false, "With an action id, also its last runs")
 
-	var workspace, space, group, trigger string
+	var workspace, space, group, trigger, watch, model string
 	create := &cobra.Command{
-		Use:         "create <name>",
-		Short:       "Make an action for a workspace, a space or a group, or for the whole browser, with a trigger node when --trigger names one",
-		Long:        "The triggers the browser sends are " + strings.Join(Triggers, ", ") + ". Any other name is an event an action emits with emit(name, data).",
+		Use:   "create <name>",
+		Short: "Make an action for a workspace, a space or a group, or for the whole browser, with a trigger node when --trigger names one, or one that watches a page with --watch",
+		Long: "The triggers the browser sends are " + strings.Join(Triggers, ", ") + ". Any other name is an event an action emits with emit(name, data).\n" +
+			"With --watch and --workspace, the page is opened in the background of the workspace, Claude reads its html once and writes the css\n" +
+			"selectors of its items into a catalogue node, and the action reads the page with them on an interval, lists the items in a group of the\n" +
+			"workspace's Attention space and badges the workspace icon with the unseen ones. Run it again for the same page to write the selectors anew.",
 		Example:     "slyb action create \"Watch the board\" --group 3f9a2c1b7d4e --trigger page.loaded",
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{cli.AnnotationMCP: "write"},
@@ -1251,6 +1728,15 @@ func NewActionCommand() *cobra.Command {
 			}
 			if strings.TrimSpace(args[0]) == "" {
 				return cli.Rejected("an action needs a name", "")
+			}
+			if watch != "" {
+				if scope.Kind != ScopeWorkspace || trigger != "" {
+					return cli.Rejected("--watch goes with --workspace and no --trigger", "slyb action create \"Review requests\" --watch https://github.com/pulls/review-requested --workspace {uuid}")
+				}
+				if !strings.HasPrefix(watch, "http://") && !strings.HasPrefix(watch, "https://") {
+					return cli.Rejected("--watch needs an http or https address", "")
+				}
+				return postActionWatch(cmd, strings.TrimSpace(args[0]), watch, scope.ID, model)
 			}
 			made := Action{ID: newID(), Name: strings.TrimSpace(args[0]), Status: ActionActive, Scope: scope, CreatedAt: now(), Nodes: []ActionNode{}, Links: []ActionLink{}}
 			if trigger != "" {
@@ -1266,6 +1752,8 @@ func NewActionCommand() *cobra.Command {
 	create.Flags().StringVar(&space, "space", "", "Make it an action of this space")
 	create.Flags().StringVar(&group, "group", "", "Make it an action of this group")
 	create.Flags().StringVar(&trigger, "trigger", "", "Start it on this event")
+	create.Flags().StringVar(&watch, "watch", "", "A page that lists items: Claude writes the selectors that read it once, and the action lists its items in the workspace's Attention space")
+	create.Flags().StringVar(&model, "model", "", "Claude model for --watch, the claude default when empty")
 
 	var updateName, updateStatus string
 	update := &cobra.Command{
@@ -1383,8 +1871,9 @@ func NewActionCommand() *cobra.Command {
 		Short: "Place a node in an action: one from the catalogue with --node, or one of its own with --kind and --code",
 		Long: "A catalogue node keeps its code in the catalogue and takes its values as --input. A node of its own carries\n" +
 			"Tengo code that reads input and data and returns a value; a condition returns true or false. The helpers are\n" +
-			"tabs(), page(url), content(tab), github(repo, kind), place(url, group, section), group(title, space, urls),\n" +
-			"order(group, urls), live(url, count, children) and emit(name, data).",
+			"tabs(), page(url), content(tab), query(url, selectors), github(repo, kind), place(url, group, section),\n" +
+			"group(title, space, urls), order(group, urls), live(url, count, children), click(url, selector),\n" +
+			"attention(title, items), badge(count) and emit(name, data).",
 		Example:     "slyb action node create 3f9a2c1b7d4e --node event.emit --input '{\"name\":\"board.changed\"}'",
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{cli.AnnotationMCP: "write"},

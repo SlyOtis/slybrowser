@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,16 +26,27 @@ const (
 	SortDate     = "date"
 	SortUsed     = "used"
 	SortManual   = "manual"
+
+	SpaceAttention = "Attention"
 )
 
 type GroupPage struct {
-	URL      string `json:"url"`
-	Title    string `json:"title"`
-	Source   string `json:"source"`
-	Verified bool   `json:"verified"`
-	AddedAt  string `json:"added_at"`
-	Rule     string `json:"rule,omitempty"`
-	RuleName string `json:"rule_name,omitempty"`
+	URL       string `json:"url"`
+	Title     string `json:"title"`
+	Source    string `json:"source"`
+	Verified  bool   `json:"verified"`
+	AddedAt   string `json:"added_at"`
+	Rule      string `json:"rule,omitempty"`
+	RuleName  string `json:"rule_name,omitempty"`
+	SeenAt    string `json:"seen_at,omitempty"`
+	HandledAt string `json:"handled_at,omitempty"`
+}
+
+type AttentionItem struct {
+	URL     string `json:"url"`
+	Title   string `json:"title"`
+	Section string `json:"section"`
+	Seen    bool   `json:"seen"`
 }
 
 type GroupSection struct {
@@ -125,6 +137,29 @@ func PutGroups(ctx context.Context, store GroupStore) error {
 	if err != nil {
 		return err
 	}
+	for g := range store.Groups {
+		sections := store.Groups[g].Sections
+		kept := map[string]GroupPage{}
+		for _, section := range sections {
+			for _, page := range section.Pages {
+				key := sortKey(page.URL)
+				first, ok := kept[key]
+				if !ok || (page.Verified && !first.Verified) || (page.Verified == first.Verified && page.AddedAt > first.AddedAt) {
+					kept[key] = page
+				}
+			}
+		}
+		for s := range sections {
+			pages := []GroupPage{}
+			for _, page := range sections[s].Pages {
+				if key := sortKey(page.URL); kept[key] == page {
+					pages = append(pages, page)
+					delete(kept, key)
+				}
+			}
+			sections[s].Pages = pages
+		}
+	}
 	if err := writeJSONFile(path, store); err != nil {
 		return err
 	}
@@ -178,7 +213,7 @@ func (group *Group) Section(label, kind string) *GroupSection {
 func (group *Group) Add(sectionLabel, kind string, page GroupPage) bool {
 	for _, section := range group.Sections {
 		for _, existing := range section.Pages {
-			if existing.URL == page.URL {
+			if sortKey(existing.URL) == sortKey(page.URL) {
 				return false
 			}
 		}
@@ -621,6 +656,139 @@ func (store *GroupStore) SpaceNamed(workspace, name string) *Space {
 func (store *GroupStore) PostSpace(workspace, name string) *Space {
 	store.Spaces = append(store.Spaces, Space{ID: newID(), Name: name, Workspace: workspace, CreatedAt: now(), History: []SortRecord{}, Discarded: []SortRecord{}})
 	return &store.Spaces[len(store.Spaces)-1]
+}
+
+func attentionKey(address string) string {
+	if at := strings.IndexAny(address, "?#"); at >= 0 {
+		address = address[:at]
+	}
+	return strings.TrimRight(address, "/")
+}
+
+func (store *GroupStore) PutAttention(workspace, title string, items []AttentionItem) (*Group, int, int) {
+	space := store.SpaceNamed(workspace, SpaceAttention)
+	if space == nil {
+		space = store.PostSpace(workspace, SpaceAttention)
+	}
+	spaceID := space.ID
+	var group *Group
+	for i := range store.Groups {
+		if store.Groups[i].SpaceID == spaceID && strings.EqualFold(store.Groups[i].Title, title) {
+			group = &store.Groups[i]
+		}
+	}
+	if group == nil {
+		group = store.PostGroup(workspace, title, false)
+		group.SpaceID = spaceID
+	}
+	taken, closed, earlier := map[string]bool{}, map[string]string{}, true
+	for _, other := range store.Groups {
+		if other.ID == group.ID {
+			earlier = false
+		}
+		if other.ID == group.ID || other.SpaceID != spaceID {
+			continue
+		}
+		for _, section := range other.Sections {
+			for _, page := range section.Pages {
+				key := attentionKey(page.URL)
+				if page.HandledAt == "" && earlier {
+					taken[key] = true
+				}
+				if page.HandledAt > closed[key] {
+					closed[key] = page.HandledAt
+				}
+			}
+		}
+	}
+	type part struct {
+		id                      string
+		fresh, waiting, handled []GroupPage
+	}
+	parts, labels := map[string]*part{}, []string{}
+	at := func(label string) *part {
+		if parts[label] == nil {
+			parts[label] = &part{id: newID()}
+			labels = append(labels, label)
+		}
+		return parts[label]
+	}
+	held, home, kept := map[string]GroupPage{}, map[string]string{}, []GroupSection{}
+	old := []GroupPage{}
+	for _, section := range group.Sections {
+		if section.Kind != KindSection {
+			kept = append(kept, section)
+			continue
+		}
+		at(section.Label).id = section.ID
+		for _, page := range section.Pages {
+			held[attentionKey(page.URL)], home[attentionKey(page.URL)] = page, section.Label
+			old = append(old, page)
+		}
+	}
+	stamp := now()
+	listed := map[string]bool{}
+	waiting, unseen := 0, 0
+	for _, item := range items {
+		key := attentionKey(item.URL)
+		page, known := held[key]
+		if item.URL == "" || listed[key] || taken[key] || (known && closed[key] != "" && closed[key] >= page.AddedAt) {
+			continue
+		}
+		listed[key] = true
+		if !known {
+			page = GroupPage{URL: item.URL, Source: SourceAction, Verified: true, AddedAt: stamp}
+		}
+		if item.Title != "" {
+			page.Title = item.Title
+		}
+		if page.HandledAt != "" {
+			page.HandledAt, page.SeenAt = "", ""
+		}
+		if item.Seen && page.SeenAt == "" {
+			page.SeenAt = stamp
+		}
+		if page.SeenAt == "" {
+			unseen++
+		}
+		waiting++
+		if known {
+			held[key], home[key] = page, item.Section
+		} else {
+			at(item.Section).fresh = append(at(item.Section).fresh, page)
+		}
+	}
+	ordered := map[string]bool{}
+	for _, page := range old {
+		key := attentionKey(page.URL)
+		if taken[key] {
+			continue
+		}
+		if listed[key] {
+			if !ordered[key] {
+				ordered[key] = true
+				at(home[key]).waiting = append(at(home[key]).waiting, held[key])
+			}
+			continue
+		}
+		if page.HandledAt == "" {
+			page.HandledAt = stamp
+		}
+		at(home[key]).handled = append(at(home[key]).handled, page)
+	}
+	sections := []GroupSection{}
+	for _, open := range []bool{true, false} {
+		for _, label := range labels {
+			made := parts[label]
+			if (len(made.fresh)+len(made.waiting) > 0) != open || len(made.fresh)+len(made.waiting)+len(made.handled) == 0 {
+				continue
+			}
+			sort.SliceStable(made.handled, func(a, b int) bool { return made.handled[a].HandledAt > made.handled[b].HandledAt })
+			sections = append(sections, GroupSection{ID: made.id, Label: label, Kind: KindSection, Pages: append(append(made.fresh, made.waiting...), made.handled...)})
+		}
+	}
+	group.Sections = append(sections, kept...)
+	return group, waiting, unseen
 }
 
 func (store *GroupStore) DefaultSpace(workspace string) *Space {

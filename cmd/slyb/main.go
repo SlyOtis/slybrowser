@@ -47,6 +47,7 @@ func main() {
 		slyb.NewWorkCommand(),
 		slyb.NewPageCommand(),
 		slyb.NewLiveCommand(),
+		slyb.NewDownloadCommand(),
 		slyb.NewThemeCommand(),
 		slyb.NewSuggestionCommand(),
 		slyb.NewWorkspaceCommand(),

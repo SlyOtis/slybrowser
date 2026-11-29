@@ -19,6 +19,7 @@ These rules steer every Organize. Claude Code rewrites them as it learns how the
 3. Reference pages, docs and specs sit apart from tasks in progress.
 4. Shopping, news and entertainment never share a group with work.
 5. Pages Claude adds stay unverified until the user opens them; a dismissed page never goes back into that group.
+6. A space is a working group of related work, a group is the more granular part inside it, and most used is an order inside a group, never a space of its own.
 `
 
 type Learned struct {
