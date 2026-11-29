@@ -62,6 +62,7 @@ type candidate struct {
 type groupOutline struct {
 	ID       string   `json:"id"`
 	Title    string   `json:"title"`
+	Space    string   `json:"space"`
 	Shelf    string   `json:"shelf"`
 	Sections []string `json:"sections"`
 	Sample   []string `json:"sample"`
@@ -126,10 +127,14 @@ func GetFindings() (string, error) {
 func outlineGroups(store GroupStore, space string) []groupOutline {
 	outlines := []groupOutline{}
 	for _, group := range store.Groups {
-		if group.Space != space || group.Title == claudeGroupTitle {
+		home := store.SpaceOf(group.SpaceID)
+		if group.Space != space || group.Title == claudeGroupTitle || (home != nil && strings.EqualFold(home.Name, SpaceAttention)) {
 			continue
 		}
 		outline := groupOutline{ID: group.ID, Title: group.Title, Shelf: group.Shelf, Sections: []string{}, Sample: []string{}}
+		if home != nil {
+			outline.Space = home.Name
+		}
 		for _, section := range group.Sections {
 			if section.Label != "" {
 				outline.Sections = append(outline.Sections, section.Label)
@@ -574,11 +579,12 @@ func postOrganizeGroup(cmd *cobra.Command, index ProjectIndex, groupID, scope, i
 	return printValue(cmd, result)
 }
 
-const spaceArrangementSchema = `{"type":"object","properties":{"groups":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"shelf":{"type":"string"}},"required":["group_id","shelf"],"additionalProperties":false}}},"required":["groups"],"additionalProperties":false}`
+const spaceArrangementSchema = `{"type":"object","properties":{"groups":{"type":"array","items":{"type":"object","properties":{"group_id":{"type":"string"},"space":{"type":"string"},"shelf":{"type":"string"}},"required":["group_id","space","shelf"],"additionalProperties":false}}},"required":["groups"],"additionalProperties":false}`
 
 type spaceArrangement struct {
 	Groups []struct {
 		GroupID string `json:"group_id"`
+		Space   string `json:"space"`
 		Shelf   string `json:"shelf"`
 	} `json:"groups"`
 }
@@ -590,29 +596,71 @@ func instructionText(instruction string) string {
 	return fmt.Sprintf("The user asked for this, and it comes before the organization rules: %s\n\n", strings.TrimSpace(instruction))
 }
 
-func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction, model string) (int, error) {
+func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction, model string) ([]string, []string, []string, error) {
 	outlines := outlineGroups(*store, space)
 	if len(outlines) == 0 {
-		return 0, nil
+		return nil, nil, nil, nil
 	}
 	outlinesJSON, _ := json.Marshal(outlines)
-	prompt := fmt.Sprintf("Arrange the groups of the user's browser space.\n\n%sGroups, with their shelf, section labels and a sample of their pages: %s\n\n"+
-		"Give every group_id once, in the order the groups should show, each with the shelf it belongs on: a short label that "+
-		"relates the groups on it, an existing shelf when it still fits, or empty for no shelf.", instructionText(instruction), outlinesJSON)
+	prompt := fmt.Sprintf("Arrange the groups of the user's browser workspace. %s\n\n%sGroups, with their space, shelf, section labels and a sample of their pages: %s\n\n"+
+		"Give every group_id once, in the order the groups should show, each with the space it belongs in by what a space is, "+
+		"its present space or another existing one when it fits, or a new one named for the work in it in one to three words, and "+
+		"the shelf it belongs on inside that space: a short label that relates the groups on it, an existing shelf when it still "+
+		"fits, or empty for no shelf.", sidebarLevels, instructionText(instruction), outlinesJSON)
 	var arranged spaceArrangement
 	finish := step("organize", fmt.Sprintf("Arranging %d groups", len(outlines)))
 	err := PostClaude(cmd.Context(), ClaudeCall{Prompt: prompt, Schema: spaceArrangementSchema, Model: model}, &arranged)
 	finish(err)
 	if err != nil {
-		return 0, err
+		return nil, nil, nil, err
+	}
+	outlined := map[string]bool{}
+	for _, outline := range outlines {
+		outlined[outline.ID] = true
 	}
 	rank := map[string]int{}
 	shelves := map[string]string{}
+	var moved, made, removed []string
+	emptied := map[string]string{}
 	for i, entry := range arranged.Groups {
-		if _, seen := rank[entry.GroupID]; !seen {
-			rank[entry.GroupID] = i
-			shelves[entry.GroupID] = strings.TrimSpace(entry.Shelf)
+		if _, seen := rank[entry.GroupID]; seen || !outlined[entry.GroupID] {
+			continue
 		}
+		rank[entry.GroupID] = i
+		shelves[entry.GroupID] = strings.TrimSpace(entry.Shelf)
+		name := strings.TrimSpace(entry.Space)
+		group, _ := store.Group(entry.GroupID)
+		from := store.SpaceOf(group.SpaceID)
+		if name == "" || strings.EqualFold(name, SpaceAttention) || (from != nil && strings.EqualFold(from.Name, name)) {
+			continue
+		}
+		to := store.SpaceNamed(space, name)
+		if to == nil {
+			to = store.PostSpace(space, name)
+			made = append(made, to.Name)
+		}
+		if from != nil {
+			emptied[from.ID] = from.Name
+			moved = append(moved, group.Title+": "+from.Name+" → "+to.Name)
+		}
+		group.SpaceID = to.ID
+	}
+	for id, name := range emptied {
+		held := false
+		for _, group := range store.Groups {
+			held = held || group.SpaceID == id
+		}
+		if held {
+			continue
+		}
+		spaces := store.Spaces[:0]
+		for _, kept := range store.Spaces {
+			if kept.ID != id {
+				spaces = append(spaces, kept)
+			}
+		}
+		store.Spaces = spaces
+		removed = append(removed, name)
 	}
 	var slots []int
 	var inSpace []Group
@@ -636,7 +684,7 @@ func postArrangeSpace(cmd *cobra.Command, store *GroupStore, space, instruction,
 		}
 		store.Groups[slot] = group
 	}
-	return len(rank), nil
+	return moved, made, removed, nil
 }
 
 func postProjectGroup(cmd *cobra.Command, index ProjectIndex, projectID, space string) (string, error) {

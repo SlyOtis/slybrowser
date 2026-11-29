@@ -219,8 +219,10 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 	if err != nil {
 		return err
 	}
+	var moved, made, removed []string
 	if strings.TrimSpace(instruction) != "" && pageURL == "" {
-		if _, err := postArrangeSpace(cmd, &store, workspace, instruction, model); err != nil {
+		moved, made, removed, err = postArrangeSpace(cmd, &store, workspace, instruction, model)
+		if err != nil {
 			return err
 		}
 	}
@@ -260,6 +262,7 @@ func postSortSpace(cmd *cobra.Command, index ProjectIndex, workspace, instructio
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].At > candidates[j].At })
 	kept, discarded := discardPages(candidates)
 	result := Sorted{Plan: plan, Placed: []Placed{}, Discarded: discarded, Spaces: []string{}, Renamed: []string{}, Moved: []string{}, Removed: []string{}, Frequent: []string{}}
+	result.Moved, result.Spaces, result.Removed = append(result.Moved, moved...), append(result.Spaces, made...), append(result.Removed, removed...)
 	if pageURL != "" {
 		kept, result.Discarded = candidates, []Discarded{}
 	}
