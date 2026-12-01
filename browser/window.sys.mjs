@@ -7,6 +7,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  setInterval: "resource://gre/modules/Timer.sys.mjs",
   ContextualIdentityService: "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   SessionStore: "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   DevToolsShim: "chrome://devtools-startup/content/DevToolsShim.sys.mjs",
@@ -18,6 +19,11 @@ const modesPref = "slybrowser.card-modes";
 const spaceIconsPref = "slybrowser.space-icons";
 const cardsPref = "slybrowser.card-state";
 const rowLimit = 8;
+const unloadAfter = 3600000;
+const unloadEvery = 300000;
+const awayAfter = 300000;
+const quietAttributes = new Set(["busy", "progress", "soundplaying", "muted", "activemedia-blocked", "attention", "titlechanged", "undiscardable"]);
+const userIdle = Cc["@mozilla.org/widget/useridleservice;1"].getService(Ci.nsIUserIdleService);
 const attached = new WeakSet();
 const expanded = new Set();
 const thinking = new Set();
@@ -35,6 +41,38 @@ export function attachWindows() {
     attach(win);
   }
   Services.obs.addObserver(subject => attach(subject), "browser-delayed-startup-finished");
+  lazy.setInterval(() => userAway() || postEvent("interval", {}), 60000);
+  lazy.setInterval(() => unloadIdleTabs().catch(logError), unloadEvery);
+}
+
+function userAway() {
+  return userIdle.idleTime > awayAfter;
+}
+
+async function unloadIdleTabs() {
+  const now = Date.now();
+  for (const win of [...browserWindows()].filter(win => attached.has(win))) {
+    const idle = realTabs(win).filter(
+      tab =>
+        !tab.selected &&
+        !tab.closing &&
+        !tab.hasAttribute("pending") &&
+        !tab.hasAttribute("sly-held") &&
+        !tab.hasAttribute("zen-essential") &&
+        !tab.hasAttribute("soundplaying") &&
+        !tab.hasAttribute("sharing") &&
+        !tab.hasAttribute("pictureinpicture") &&
+        !State.liveItem(tabUrl(tab)) &&
+        !(lazy.DevToolsShim.isInitialized() && lazy.DevToolsShim.hasToolboxForTab(tab)) &&
+        now - Math.max(tab.lastAccessed || 0, tab._slyMoved ?? 0) > unloadAfter
+    );
+    for (const tab of idle) {
+      await win.gBrowser.prepareDiscardBrowser(tab);
+      if (!tab.selected && !tab.closing) {
+        win.gBrowser.discardBrowser(tab);
+      }
+    }
+  }
 }
 
 export function refreshWindows() {
@@ -91,6 +129,11 @@ function attach(win) {
   const schedule = () => {
     win.clearTimeout(win._slyRender);
     win._slyRender = win.setTimeout(() => {
+      if (win.document.hidden) {
+        win._slyStale = true;
+        return;
+      }
+      win._slyStale = false;
       tagTabs(win);
       renderViews(win);
       renderPage(win);
@@ -337,9 +380,23 @@ function attach(win) {
   }).observe(doc.getElementById("tabbrowser-tabs"), { attributes: true, attributeFilter: ["zen-workspace-id"], subtree: true });
   decorateSpaces(win);
 
-  for (const event of ["TabOpen", "TabClose", "TabAttrModified", "TabSelect", "ZenWorkspacesUIUpdate"]) {
+  for (const event of ["TabOpen", "TabClose", "TabSelect", "ZenWorkspacesUIUpdate"]) {
     win.addEventListener(event, schedule);
   }
+  win.addEventListener("TabAttrModified", event => {
+    const changed = event.detail?.changed ?? [];
+    if (changed.length && changed.every(name => quietAttributes.has(name))) {
+      return;
+    }
+    if (!patchTab(win, event.target, changed)) {
+      schedule();
+    }
+  });
+  win.addEventListener("visibilitychange", () => {
+    if (!win.document.hidden && win._slyStale) {
+      schedule();
+    }
+  });
   win.addEventListener("TabOpen", event => {
     const opener = event.target.openerTab;
     if (opener && !event.target.pinned && !win.gURLBar.hasAttribute("zen-newtab")) {
@@ -434,8 +491,7 @@ function attach(win) {
     win.addEventListener(event, noteFocus);
   }
   win.setInterval(() => recordFocus(win, true), 60000);
-  win.setInterval(() => postEvent("interval", {}), 60000);
-  win.setInterval(() => watchHeld(win).catch(logError), 10000);
+  win.setInterval(() => userAway() || watchHeld(win).catch(logError), 10000);
   win.addEventListener("TabSelect", () => noteInteraction(win, win.gBrowser.selectedTab));
   win.addEventListener("TabClose", event => noteInteraction(win, event.target));
   win.addEventListener("TabSelect", () => postEvent("tab.selected", tabEvent(win.gBrowser.selectedTab)));
@@ -445,6 +501,9 @@ function attach(win) {
     onLocationChange(browser, webProgress) {
       if (webProgress.isTopLevel) {
         const moved = win.gBrowser.getTabForBrowser(browser);
+        if (moved) {
+          moved._slyMoved = Date.now();
+        }
         noteInteraction(win, moved);
         const address = browser.currentURI?.spec ?? "";
         if (moved?._slyOpener && /^https?:/.test(address)) {
@@ -875,8 +934,9 @@ async function renderCards(win) {
   win._slyCardsBusy = true;
   try {
     await loadIcons();
-    win.document.getElementById("navigator-toolbox")?.toggleAttribute("sly-loading", !!win.document.querySelector(".sly-cards[sly-loading]"));
-    for (const workspace of win.document.querySelectorAll("zen-workspace[sly-cards]")) {
+    const active = win.document.getElementById(win.gZenWorkspaces.activeWorkspace);
+    win.document.getElementById("navigator-toolbox")?.toggleAttribute("sly-loading", !!active?.querySelector(":scope > .sly-cards[sly-loading]"));
+    for (const workspace of active?.hasAttribute("sly-cards") ? [active] : []) {
       const board = workspace.querySelector(":scope > .sly-cards");
       if (!board) {
         continue;
@@ -1168,25 +1228,28 @@ function renderCard(win, space, card, stats, openByUrl) {
   if (card.group) {
     dropTarget(win, node, card.group.id, "");
   }
-  const context = { win, space, card, stats, openByUrl, showAll: expanded.has(card.key), shown: 0, hidden: 0 };
-  renderTree(body, sectionTree(card.parts), 0, context);
-  const shown = context.shown;
-  const showAll = context.showAll;
   body.style.maxHeight = card.collapsed ? "0px" : "none";
   node.append(body);
+  const fill = () => {
+    const context = { win, space, card, stats, openByUrl, showAll: expanded.has(card.key), shown: 0, hidden: 0 };
+    renderTree(body, sectionTree(card.parts), 0, context);
+    if (!context.showAll && context.shown + context.hidden < total) {
+      node.setAttribute("truncated", "true");
+      const more = element(doc, "label", "sly-card-expand", { value: `Expand all · ${total - context.shown - context.hidden} more`, tooltiptext: `Show all ${total} pages of ${card.title}` });
+      more.addEventListener("click", () => {
+        expanded.add(card.key);
+        win._slyGrow = { key: card.key, from: body.offsetHeight };
+        renderCards(win);
+      });
+      node.append(more);
+    }
+  };
+  if (!card.collapsed) {
+    fill();
+  }
   if (win._slyGrow?.key === card.key) {
     growBody(win, body, win._slyGrow.from);
     win._slyGrow = null;
-  }
-  if (!showAll && shown + context.hidden < total) {
-    node.setAttribute("truncated", "true");
-    const more = element(doc, "label", "sly-card-expand", { value: `Expand all · ${total - shown - context.hidden} more`, tooltiptext: `Show all ${total} pages of ${card.title}` });
-    more.addEventListener("click", () => {
-      expanded.add(card.key);
-      win._slyGrow = { key: card.key, from: body.offsetHeight };
-      renderCards(win);
-    });
-    node.append(more);
   }
   head.addEventListener("click", () => {
     card.collapsed = !card.collapsed;
@@ -1196,8 +1259,7 @@ function renderCard(win, space, card, stats, openByUrl) {
       opened.add(card.key);
     }
     if (!card.collapsed && body.childElementCount === 0) {
-      renderCards(win);
-      return;
+      fill();
     }
     node.toggleAttribute("folded", card.collapsed);
     head.setAttribute("tooltiptext", card.collapsed ? `Expand ${card.title}` : `Collapse ${card.title}`);
@@ -1214,6 +1276,7 @@ function renderRow(win, space, card, page, stats, openByUrl) {
     row.dataset.url = page.url;
   }
   row._slyTab = tab;
+  row._slyTitled = !!page.tab && !page.search;
   row.toggleAttribute("selected", !!tab?.selected);
   row.toggleAttribute("sly-open", !!tab && !tab.hasAttribute("pending"));
   row.toggleAttribute("unverified", !!page.unverified);
@@ -1292,6 +1355,33 @@ function renderRow(win, space, card, page, stats, openByUrl) {
     }
   });
   return row;
+}
+
+function patchTab(win, tab, changed) {
+  if (!changed.length || changed.some(name => name !== "label" && name !== "image" && !quietAttributes.has(name))) {
+    return false;
+  }
+  const rows = [...win.document.querySelectorAll(".sly-card-tab")].filter(row => row._slyTab === tab);
+  if (rows.some(row => row.hasAttribute("sly-live"))) {
+    return false;
+  }
+  for (const row of rows) {
+    if (changed.includes("image")) {
+      row.querySelector(":scope > .sly-card-icon")?.setAttribute("src", tab.getAttribute("image") || siteIcon(row.dataset.url ?? ""));
+    }
+    if (changed.includes("label") && row._slyTitled && tab.label) {
+      const label = row.querySelector(":scope > .sly-card-label");
+      label?.setAttribute("value", tab.label);
+      label?.setAttribute("tooltiptext", `${tab.label}\n${row.dataset.url ?? ""}`);
+    }
+  }
+  if (tab.selected) {
+    renderPage(win);
+  }
+  if (changed.includes("image") && (tab.selected || tab.hasAttribute("zen-essential") || tab.pinned)) {
+    renderApps(win);
+  }
+  return true;
 }
 
 async function openRow(win, space, card, page, tab) {
@@ -3662,7 +3752,9 @@ function landingTab(win, closed) {
   const workspace = win.document.getElementById(closed.getAttribute("zen-workspace-id"));
   const group = landingGroup(win);
   const rows = scope => [...(workspace?.querySelectorAll(`${scope} .sly-card-tab`) ?? [])].map(row => row._slyTab).filter(tab => tab && tab !== closed && tab.isConnected && !tab.closing);
-  return (group ? rows(`:scope > .sly-cards .sly-card[data-key="group:${group.id}"]`).find(tab => !tab.hasAttribute("pending")) : null) ?? rows(":scope > .sly-open")[0] ?? null;
+  const loaded = tab => tab !== closed && !tab.closing && !tab.hasAttribute("pending");
+  const member = group ? rows(`:scope > .sly-cards .sly-card[data-key="group:${group.id}"]`).find(loaded) ?? realTabs(win).find(tab => loaded(tab) && groupOfTab(tab)?.id === group.id) : null;
+  return member ?? rows(":scope > .sly-open")[0] ?? null;
 }
 
 function markLanding(win) {
