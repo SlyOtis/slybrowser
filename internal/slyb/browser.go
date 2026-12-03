@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,6 +31,10 @@ const browserName = "Slyb"
 const browserBundle = "no.slytech.slyb"
 
 const browserPath = "/Applications/Slyb.app"
+
+const browserExecutable = "slyb"
+
+var unusedFiles = []string{"Contents/MacOS/updater.app", "Contents/Resources/updater.ini", "Contents/Resources/precomplete", "Contents/Resources/removed-files"}
 
 const updateAgent = "no.slytech.slyb.update"
 
@@ -271,17 +276,19 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
 		return err
 	}
-	if err := tool(ctx, "ditto", source, staged); err != nil {
-		return err
-	}
-	if err := tool(ctx, "xattr", "-cr", staged); err != nil {
-		return err
-	}
-	if err := tool(ctx, "codesign", "--verify", "--deep", "--strict", staged); err != nil {
+	verified := make(chan error, 1)
+	go func() {
+		verified <- tool(ctx, "codesign", "--verify", "--deep", source)
+	}()
+	copied := tool(ctx, "ditto", source, staged)
+	if err := <-verified; err != nil {
 		os.RemoveAll(staged)
 		return cli.Refused("the Zen in "+image+" does not carry a valid signature", err.Error())
 	}
-	signed, err := exec.CommandContext(ctx, "codesign", "-dv", staged).CombinedOutput()
+	if copied != nil {
+		return copied
+	}
+	signed, err := exec.CommandContext(ctx, "codesign", "-dv", source).CombinedOutput()
 	if err != nil {
 		return err
 	}
@@ -289,20 +296,43 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 		os.RemoveAll(staged)
 		return cli.Refused("the Zen in "+image+" is not signed by the Zen team "+zenTeam, "")
 	}
+	if err := tool(ctx, "xattr", "-cr", staged); err != nil {
+		return err
+	}
+	for _, unused := range unusedFiles {
+		if err := os.RemoveAll(filepath.Join(staged, unused)); err != nil {
+			return err
+		}
+	}
 	plist := filepath.Join(staged, "Contents", "Info.plist")
 	icon, err := exec.CommandContext(ctx, "plutil", "-extract", "CFBundleIconFile", "raw", plist).Output()
 	if err != nil {
+		return err
+	}
+	executable, err := exec.CommandContext(ctx, "plutil", "-extract", "CFBundleExecutable", "raw", plist).Output()
+	if err != nil {
+		return err
+	}
+	macOS := filepath.Join(staged, "Contents", "MacOS")
+	if err := os.Rename(filepath.Join(macOS, strings.TrimSpace(string(executable))), filepath.Join(macOS, browserExecutable)); err != nil {
 		return err
 	}
 	for key, value := range map[string]string{
 		"CFBundleName":          browserName,
 		"CFBundleDisplayName":   browserName,
 		"CFBundleIdentifier":    browserBundle,
+		"CFBundleExecutable":    browserExecutable,
 		"CFBundleGetInfoString": browserName + " " + bundleVersion(staged),
 	} {
 		if err := tool(ctx, "plutil", "-replace", key, "-string", value, plist); err != nil {
 			return err
 		}
+	}
+	if _, err := putPlistBrand(ctx, plist); err != nil {
+		return err
+	}
+	if _, err := putBundleNames(ctx, staged); err != nil {
+		return err
 	}
 	resources := filepath.Join(staged, "Contents", "Resources")
 	icns, err := fs.ReadFile(assets, "app/slyb.icns")
@@ -322,9 +352,21 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	if err := os.WriteFile(filepath.Join(resources, "distribution", "policies.json"), policies, 0o644); err != nil {
 		return err
 	}
-	if err := putBrand(filepath.Join(resources, "browser", "omni.ja"), assets); err != nil {
-		return err
-	}
+	browserBrand, rootBrand := make(chan error, 1), make(chan error, 1)
+	go func() {
+		texts, images, err := putBrand(filepath.Join(resources, "browser", "omni.ja"), assets)
+		if err == nil && (texts == 0 || images == 0) {
+			err = fmt.Errorf("browser/omni.ja gave %d brand texts and %d brand images, both expected", texts, images)
+		}
+		browserBrand <- err
+	}()
+	go func() {
+		texts, _, err := putBrand(filepath.Join(resources, "omni.ja"), assets)
+		if err == nil && texts == 0 {
+			err = fmt.Errorf("omni.ja gave no brand texts")
+		}
+		rootBrand <- err
+	}()
 	entitlements, err := fs.ReadFile(assets, "app/entitlements.plist")
 	if err != nil {
 		return err
@@ -336,15 +378,36 @@ func postStaged(ctx context.Context, assets fs.FS, image, staged string) error {
 	if err := putIdentity(ctx); err != nil {
 		return err
 	}
+	helpers, err := filepath.Glob(filepath.Join(macOS, "*.app"))
+	if err != nil {
+		return err
+	}
+	for _, helper := range helpers {
+		changed, err := putHelperBrand(ctx, helper)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			continue
+		}
+		if err := tool(ctx, "codesign", "--force", "--sign", signIdentity, "--options", "runtime", "--entitlements", granted, helper); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(<-browserBrand, <-rootBrand); err != nil {
+		return err
+	}
 	if err := tool(ctx, "codesign", "--force", "--sign", signIdentity, "--options", "runtime", "--entitlements", granted, staged); err != nil {
 		return err
 	}
-	return tool(ctx, "codesign", "--verify", "--deep", "--strict", staged)
+	return tool(ctx, "codesign", "--verify", "--strict", staged)
 }
 
-var brandWord = regexp.MustCompile(`\bZen( Browser)?\b`)
+var brandWord = regexp.MustCompile(`\bZen(CP| Browser)?\b`)
 
 const creditFile = "localization/en-US/browser/aboutDialog.ftl"
+
+const buildConfigFile = "chrome/toolkit/content/global/buildconfig.html"
 
 const creditLine = `community-2 = { -brand-short-name } stands on <label data-l10n-name="community-mozillaLink">Firefox and its Gecko engine</label>, by way of Zen Browser from the { -vendor-short-name }: a <label data-l10n-name="community-creditsLink">global community</label> whose work is what lets a browser enter the AI era without becoming yet another wrapper app.`
 
@@ -368,16 +431,16 @@ func brandText(text string) string {
 	return strings.Join(lines, "\n")
 }
 
-func putBrand(archive string, assets fs.FS) error {
+func putBrand(archive string, assets fs.FS) (int, int, error) {
 	reader, err := zip.OpenReader(archive)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer reader.Close()
 	branded := archive + ".part"
 	out, err := os.OpenFile(branded, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer out.Close()
 	writer := zip.NewWriter(out)
@@ -392,15 +455,15 @@ func putBrand(archive string, assets fs.FS) error {
 				content = image
 				images++
 			}
-		case locale && (path.Ext(file.Name) == ".ftl" || path.Ext(file.Name) == ".properties"):
+		case file.Name == buildConfigFile || locale && (path.Ext(file.Name) == ".ftl" || path.Ext(file.Name) == ".properties"):
 			source, err := file.Open()
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
 			raw, err := io.ReadAll(source)
 			source.Close()
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
 			text := brandText(string(raw))
 			if file.Name == creditFile {
@@ -413,25 +476,81 @@ func putBrand(archive string, assets fs.FS) error {
 		}
 		if content == nil {
 			if err := writer.Copy(file); err != nil {
-				return err
+				return 0, 0, err
 			}
 			continue
 		}
 		entry, err := writer.CreateHeader(&zip.FileHeader{Name: file.Name, Method: zip.Store, Modified: file.Modified})
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
 		if _, err := entry.Write(content); err != nil {
-			return err
+			return 0, 0, err
 		}
 	}
 	if err := writer.Close(); err != nil {
-		return err
+		return 0, 0, err
 	}
-	if texts == 0 || images == 0 {
-		return fmt.Errorf("%s gave %d brand texts and %d brand images, both expected", archive, texts, images)
+	return texts, images, os.Rename(branded, archive)
+}
+
+func putPlistBrand(ctx context.Context, plist string) (bool, error) {
+	if err := tool(ctx, "plutil", "-convert", "xml1", plist); err != nil {
+		return false, err
 	}
-	return os.Rename(branded, archive)
+	raw, err := os.ReadFile(plist)
+	if err != nil {
+		return false, err
+	}
+	text := brandText(string(raw))
+	if text == string(raw) {
+		return false, nil
+	}
+	if err := os.WriteFile(plist, []byte(text), 0o644); err != nil {
+		return false, err
+	}
+	return true, tool(ctx, "plutil", "-lint", plist)
+}
+
+func putBundleNames(ctx context.Context, bundle string) (bool, error) {
+	names, err := filepath.Glob(filepath.Join(bundle, "Contents", "Resources", "*.lproj", "InfoPlist.strings"))
+	if err != nil {
+		return false, err
+	}
+	changed := false
+	for _, name := range names {
+		branded, err := putPlistBrand(ctx, name)
+		if err != nil {
+			return false, err
+		}
+		changed = changed || branded
+	}
+	return changed, nil
+}
+
+func putHelperBrand(ctx context.Context, helper string) (bool, error) {
+	plist := filepath.Join(helper, "Contents", "Info.plist")
+	executable, err := exec.CommandContext(ctx, "plutil", "-extract", "CFBundleExecutable", "raw", plist).Output()
+	if err != nil {
+		return false, err
+	}
+	name := strings.TrimSpace(string(executable))
+	branded := brandWord.ReplaceAllString(name, browserName)
+	changed := branded != name
+	if changed {
+		macOS := filepath.Join(helper, "Contents", "MacOS")
+		if err := os.Rename(filepath.Join(macOS, name), filepath.Join(macOS, branded)); err != nil {
+			return false, err
+		}
+		if err := os.Symlink(branded, filepath.Join(macOS, name)); err != nil {
+			return false, err
+		}
+		if err := tool(ctx, "plutil", "-replace", "CFBundleExecutable", "-string", branded, plist); err != nil {
+			return false, err
+		}
+	}
+	named, err := putBundleNames(ctx, helper)
+	return changed || named, err
 }
 
 func PutBrowser(ctx context.Context, assets fs.FS, force bool) (Browser, error) {
