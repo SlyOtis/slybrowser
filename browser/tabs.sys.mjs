@@ -4,6 +4,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   SessionStore: "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   ContextualIdentityService: "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
+  NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
 });
 
 const ids = new WeakMap();
@@ -275,5 +276,55 @@ export async function postTabScript(tab, script, message) {
 }
 
 export const fetchedPages = new Map();
+
+const pageResponses = new Map();
+
+export function getPageResponse(url, userContextId, { etag = "", modified = "" } = {}) {
+  const key = `${userContextId} ${url} ${etag} ${modified}`;
+  if (!pageResponses.has(key)) {
+    const read = new Promise((resolve, reject) => {
+      const uri = Services.io.newURI(url);
+      const channel = lazy.NetUtil.newChannel({
+        uri,
+        loadingPrincipal: Services.scriptSecurityManager.createContentPrincipal(uri, { userContextId }),
+        securityFlags: Ci.nsILoadInfo.SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
+        contentPolicyType: Ci.nsIContentPolicy.TYPE_OTHER,
+      }).QueryInterface(Ci.nsIHttpChannel);
+      const jar = Cc["@mozilla.org/cookieJarSettings;1"].createInstance(Ci.nsICookieJarSettings);
+      jar.initWithURI(uri, false);
+      channel.loadInfo.cookieJarSettings = jar;
+      channel.loadFlags |= Ci.nsIRequest.LOAD_BYPASS_CACHE | Ci.nsIRequest.INHIBIT_CACHING;
+      if (etag) {
+        channel.setRequestHeader("If-None-Match", etag, false);
+      }
+      if (modified) {
+        channel.setRequestHeader("If-Modified-Since", modified, false);
+      }
+      lazy.NetUtil.asyncFetch(channel, (stream, result, request) => {
+        try {
+          const http = request.QueryInterface(Ci.nsIHttpChannel);
+          if (!Components.isSuccessCode(result)) {
+            throw new Error(`${url} could not be read (${result})`);
+          }
+          const header = name => {
+            try {
+              return http.getResponseHeader(name);
+            } catch {
+              return "";
+            }
+          };
+          const size = http.responseStatus === 304 ? 0 : stream.available();
+          const text = size ? lazy.NetUtil.readInputStreamToString(stream, size, { charset: http.contentCharset || "UTF-8" }) : "";
+          resolve({ url: http.URI.spec, status: http.responseStatus, etag: header("ETag"), modified: header("Last-Modified"), text });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    pageResponses.set(key, read);
+    read.finally(() => pageResponses.delete(key)).catch(() => {});
+  }
+  return pageResponses.get(key);
+}
 
 export const pinnedPref = "slybrowser.apps.pinned";

@@ -1,4 +1,4 @@
-export async function pageScript({ name, selectors, selector, version = "", wait = 0, url = "", pattern = "" }) {
+export async function pageScript({ name, selectors, selector, version = "", wait = 0, url = "", pattern = "", html = "" }, scope = globalThis) {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const found = async query => {
     const until = Date.now() + wait;
@@ -23,28 +23,32 @@ export async function pageScript({ name, selectors, selector, version = "", wait
     }
     return node.getAttribute(attribute) ?? "";
   };
-  const label = () => {
-    const named = version ? read(document.documentElement, version) : "";
+  const label = page => {
+    const named = version ? read(page.documentElement, version) : "";
     if (named) {
       return named;
     }
-    const assets = [...document.querySelectorAll("script[src], link[rel=\"stylesheet\"][href]")].map(node => node.src || node.href).sort().join(" ");
+    const assets = [...page.querySelectorAll("script[src], link[rel=\"stylesheet\"][href]")].map(node => node.src || node.href).sort().join(" ");
     let hash = 2166136261;
     for (let at = 0; at < assets.length; at++) {
       hash = Math.imul(hash ^ assets.charCodeAt(at), 16777619) >>> 0;
     }
     return assets ? `assets:${hash.toString(16)}` : "";
   };
-  if (name === "fetch") {
-    const response = await fetch(url, { credentials: "include", cache: "no-store" });
-    const fetched = new DOMParser().parseFromString(await response.text(), "text/html");
+  if (name === "parse") {
+    const parsed = new scope.DOMParser().parseFromString(html, "text/html");
+    if (!parsed.querySelector("base[href]")) {
+      parsed.head.prepend(Object.assign(parsed.createElement("base"), { href: url }));
+    }
     const { row, ...fields } = selectors ?? {};
-    const rows = row ? [...fetched.querySelectorAll(row)].filter(node => !pattern || new RegExp(pattern).test(node.textContent ?? "")).map(node => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, read(node, String(field))]))) : [];
-    const root = fetched.documentElement;
+    const rows = row ? [...parsed.querySelectorAll(row)].filter(node => !pattern || new RegExp(pattern).test(node.textContent ?? "")).map(node => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, read(node, String(field))]))) : [];
+    const feed = parsed.querySelector("link[rel=\"alternate\"][type*=\"rss\"], link[rel=\"alternate\"][type*=\"atom\"]")?.href ?? "";
+    const stamp = label(parsed);
+    const root = parsed.documentElement;
     root.querySelectorAll("svg").forEach(node => node.replaceChildren());
     root.querySelectorAll("style, noscript, link, template, iframe, img, picture, video, canvas, script:not([type=\"application/json\"])").forEach(node => node.remove());
-    const head = [...fetched.querySelectorAll("meta[name], meta[property]")].map(node => node.outerHTML).join("");
-    return { url: response.url, status: response.status, title: fetched.title, rows, html: (head + (fetched.body ?? root).outerHTML).replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").slice(0, 120000) };
+    const head = [...parsed.querySelectorAll("meta[name], meta[property]")].map(node => node.outerHTML).join("");
+    return { url, title: parsed.title, version: stamp, feed, rows, html: (head + (parsed.body ?? root).outerHTML).replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").slice(0, 120000) };
   }
   if (name === "html") {
     await pause(wait);
@@ -68,25 +72,7 @@ export async function pageScript({ name, selectors, selector, version = "", wait
       throw new Error("query needs the selector row");
     }
     const rows = await found(row);
-    return { url: location.href, version: label(), rows: rows.map(node => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, read(node, String(field))]))) };
-  }
-  if (name === "signature") {
-    const links = [...new Set([...document.querySelectorAll("a[href]")].map(node => node.href))].sort().join(" ");
-    const feed = document.querySelector("link[rel=\"alternate\"][type*=\"rss\"], link[rel=\"alternate\"][type*=\"atom\"]")?.href ?? "";
-    let fed = "";
-    if (feed) {
-      try {
-        fed = await (await fetch(feed, { cache: "no-store" })).text();
-      } catch {
-        fed = "";
-      }
-    }
-    const text = `${document.title} ${links} ${fed}`;
-    let hash = 2166136261;
-    for (let at = 0; at < text.length; at++) {
-      hash = Math.imul(hash ^ text.charCodeAt(at), 16777619) >>> 0;
-    }
-    return { url: location.href, feed, signature: hash.toString(16) };
+    return { url: location.href, version: label(document), rows: rows.map(node => Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, read(node, String(field))]))) };
   }
   if (name === "click") {
     const [node] = await found(selector);

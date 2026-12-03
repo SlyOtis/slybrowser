@@ -641,7 +641,7 @@ func (host *actionHost) helpers(placed *ActionNode) script.Helpers {
 			}
 			return toObject(content)
 		}},
-		{Name: "query", Signature: "query(url string, selectors map) => array", Group: "browser", Description: "The rows of a page the workspace holds open in the background, reloaded and read with css selectors: row matches each item, every other key is a selector inside the row and becomes a field, its text or with selector@attribute that attribute.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+		{Name: "query", Signature: "query(url string, selectors map) => array", Group: "browser", Description: "The rows of a page, requested again with the workspace's login and read with css selectors: row matches each item, every other key is a selector inside the row and becomes a field, its text or with selector@attribute that attribute. A page that answers unchanged keeps its rows; one that lists nothing without its script, or sends to a sign in, is opened once in a background tab, read and closed.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
 			address := textArg(args, 0)
 			selectors := map[string]any{}
 			if len(args) > 1 {
@@ -653,7 +653,7 @@ func (host *actionHost) helpers(placed *ActionNode) script.Helpers {
 			}
 			return toObject(rows)
 		}},
-		{Name: "read", Signature: "read(url string, selectors map, pattern string) => array", Group: "browser", Description: "The rows of a page read without opening it: the browser fetches it with the workspace's login through a tab of the same site and reads it with css selectors as query does, keeping only rows whose text matches pattern when one is given. A read is kept five minutes, or until the page is used in a tab.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+		{Name: "read", Signature: "read(url string, selectors map, pattern string) => array", Group: "browser", Description: "The rows of a page read without opening it: the browser requests it with the workspace's login and reads it with css selectors as query does, keeping only rows whose text matches pattern when one is given. A read is kept five minutes, or until the page is used in a tab.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
 			address := textArg(args, 0)
 			selectors := map[string]any{}
 			if len(args) > 1 {

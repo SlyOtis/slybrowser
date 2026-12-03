@@ -1,6 +1,5 @@
 import { State, logError, paths, readPipe, runSlyb as runSlybCommand } from "resource://slybrowser/state.sys.mjs";
-import { pageScript } from "resource://slybrowser/page.sys.mjs";
-import { browserWindows, dimmedColors, fetchedPages, getSpaceContext, isPopup, loginColors, loginContext, pinnedPref, postOpenPage, postTabScript, putSpaceLook, putTabContext, realTabs, tabId, tabLogin, tabUrl, themeFromColors, themeOpacity } from "resource://slybrowser/tabs.sys.mjs";
+import { browserWindows, dimmedColors, fetchedPages, getPageResponse, getSpaceContext, isPopup, loginColors, loginContext, pinnedPref, postOpenPage, putSpaceLook, putTabContext, realTabs, tabId, tabLogin, tabUrl, themeFromColors, themeOpacity } from "resource://slybrowser/tabs.sys.mjs";
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
@@ -818,9 +817,9 @@ function tagTabs(win) {
     if (member && !tab.hasAttribute("sly-group")) {
       tab.setAttribute("sly-group", member);
     }
-    const held = lazy.SessionStore.getCustomTabValue(tab, "sly-held");
-    if (held && !tab.hasAttribute("sly-held")) {
-      tab.setAttribute("sly-held", held);
+    if (lazy.SessionStore.getCustomTabValue(tab, "sly-held") && !tab.hasAttribute("sly-held")) {
+      win.gBrowser.removeTab(tab);
+      continue;
     }
     const project = State.projectOf(tabUrl(tab));
     if (project) {
@@ -4080,29 +4079,35 @@ function noteInteraction(win, tab) {
   const workspace = tab.getAttribute("zen-workspace-id");
   const item = tabUrl(tab).replace(/[?#].*$/, "").replace(/\/+$/, "");
   for (const [key, entry] of fetchedPages) {
+    if (entry.watched && site && siteOf(entry.address) === site && entry.space === workspace) {
+      postHeldChanged(win, entry.address, workspace, heldDebounce);
+    }
     if (entry.url === item) {
       fetchedPages.delete(key);
-    }
-  }
-  for (const held of realTabs(win)) {
-    const url = held.getAttribute("sly-held");
-    if (url && site && siteOf(url) === site && held.getAttribute("zen-workspace-id") === workspace) {
-      postHeldChanged(win, url, workspace, heldDebounce);
     }
   }
 }
 
 async function watchHeld(win) {
-  for (const tab of realTabs(win)) {
-    const url = tab.getAttribute("sly-held");
-    if (!url || tab.hasAttribute("pending") || tab.linkedBrowser.webProgress?.isLoadingDocument) {
+  const feeds = new Map();
+  for (const entry of fetchedPages.values()) {
+    if (entry.watched && entry.feed) {
+      const key = `${entry.context} ${entry.feed}`;
+      feeds.set(key, [...(feeds.get(key) ?? []), entry]);
+    }
+  }
+  for (const entries of feeds.values()) {
+    const [first] = entries;
+    const response = await getPageResponse(first.feed, first.context, first.fed ?? {});
+    if (response.status === 304) {
       continue;
     }
-    const read = await postTabScript(tab, pageScript, { name: "signature" });
-    if (tab._slySignature && tab._slySignature !== read.signature) {
-      postHeldChanged(win, url, tab.getAttribute("zen-workspace-id"), heldSettle);
+    for (const entry of entries) {
+      if (entry.fed && entry.fed.text !== response.text) {
+        postHeldChanged(win, entry.address, entry.space, heldSettle);
+      }
+      entry.fed = { etag: response.etag, modified: response.modified, text: response.text };
     }
-    tab._slySignature = read.signature;
   }
 }
 

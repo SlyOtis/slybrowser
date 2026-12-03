@@ -9,6 +9,7 @@ import {
   getSpaceContext,
   getTab,
   fetchedPages,
+  getPageResponse,
   postHeldTab,
   postLazyTab,
   postTabScript,
@@ -318,68 +319,100 @@ async function getTabMetadata({ id }) {
 const pageWait = { html: 2500, query: 6000, click: 6000 };
 const pageLoad = 30000;
 
-async function postPage(name, { url, space, selectors, selector, version }) {
+async function postPage(name, { url, space, selectors, selector, version, rendered = false }) {
   if (!url) {
     throw new Error("name the url of the page");
   }
+  if (name === "query" && !rendered) {
+    return getFetchedPage({ url, space, selectors, version, fresh: true });
+  }
   const win = browserWindow();
-  const { tab, made } = postHeldTab(win, url, space);
-  if (!made && name !== "click") {
-    tab.linkedBrowser.reload();
+  const passing = name !== "click";
+  const tab = passing ? win.gBrowser.addTrustedTab(url, { inBackground: true, skipAnimation: true, userContextId: getSpaceContext(win, space) }) : postHeldTab(win, url, space).tab;
+  if (passing) {
+    tab.setAttribute("sly-held", url);
+    if (space) {
+      win.gZenWorkspaces.moveTabToWorkspace(tab, space);
+    }
   }
   const pause = ms => new Promise(resolve => win.setTimeout(resolve, ms));
   const until = Date.now() + pageLoad;
-  for (;;) {
-    await pause(400);
-    while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
-      if (Date.now() > until) {
-        throw new Error(`${url} did not finish loading`);
+  try {
+    for (;;) {
+      await pause(400);
+      while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
+        if (Date.now() > until) {
+          throw new Error(`${url} did not finish loading`);
+        }
+        await pause(200);
       }
-      await pause(200);
+      try {
+        return await postTabScript(tab, pageScript, { name, selectors, selector, version, wait: pageWait[name] });
+      } catch (error) {
+        if (Date.now() > until || !/destroyed before query/.test(String(error))) {
+          throw error;
+        }
+      }
     }
-    try {
-      const result = await postTabScript(tab, pageScript, { name, selectors, selector, version, wait: pageWait[name] });
-      tab._slySignature = null;
-      return result;
-    } catch (error) {
-      if (Date.now() > until || !/destroyed before query/.test(String(error))) {
-        throw error;
-      }
+  } finally {
+    if (passing) {
+      win.gBrowser.removeTab(tab);
     }
   }
 }
 
 const fetchedFor = 300000;
+const scriptedPages = new Map();
 
-async function getFetchedPage({ url, space, selectors, pattern = "" }) {
+async function getFetchedPage({ url, space, selectors, pattern = "", version = "", fresh = false }) {
   if (!url) {
     throw new Error("name the url of the page");
   }
-  const key = JSON.stringify([space ?? "", url.replace(/#.*$/, ""), selectors ?? null, pattern]);
+  const key = JSON.stringify([space ?? "", url.replace(/#.*$/, ""), selectors ?? null, pattern, version]);
   const known = fetchedPages.get(key);
-  if (known && Date.now() - known.at < fetchedFor) {
+  if (known && !fresh && Date.now() - known.at < fetchedFor) {
     return known.read;
   }
   const win = browserWindow();
-  const origin = new URL(url).origin;
   const context = getSpaceContext(win, space);
-  const near = tab => !tab.hasAttribute("pending") && tab.userContextId === context && (!space || tab.getAttribute("zen-workspace-id") === space) && URL.parse(tabUrl(tab))?.origin === origin;
-  const tab = realTabs(win).filter(near).sort((a, b) => b.hasAttribute("sly-held") - a.hasAttribute("sly-held"))[0] ?? postHeldTab(win, `${origin}/`, space).tab;
-  tab._slyUsed = Date.now();
-  const until = Date.now() + pageLoad;
-  while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
-    if (Date.now() > until) {
-      throw new Error(`${origin} did not finish loading`);
-    }
-    await new Promise(resolve => win.setTimeout(resolve, 200));
+  const page = `${context} ${url}`;
+  const scripted = scriptedPages.get(page);
+  let rendered = known?.rendered ?? 0;
+  if (known && scripted && Date.now() - rendered < fetchedFor) {
+    return known.read;
   }
-  const read = await postTabScript(tab, pageScript, { name: "fetch", url, selectors, pattern });
+  const response = await getPageResponse(url, context, known ?? {});
+  if (response.status === 304 && known) {
+    known.at = Date.now();
+    return { ...known.read, status: 304 };
+  }
+  let read = { ...(await pageScript({ name: "parse", url: response.url, html: response.text, selectors, pattern, version }, win)), status: response.status };
+  const where = address => {
+    const parsed = URL.parse(address);
+    return parsed ? `${parsed.host}${parsed.pathname.replace(/\/+$/, "")}` : address;
+  };
+  const moved = where(read.url) !== where(url);
+  if (read.rows.length && !moved && scripted === undefined) {
+    scriptedPages.set(page, false);
+  }
+  if (fresh && (moved || (!read.rows.length && scripted !== false))) {
+    if (!moved && known && Date.now() - rendered < fetchedFor) {
+      read = { ...known.read, status: read.status };
+    } else {
+      const shown = await postPage("query", { url, space, selectors, version, rendered: true });
+      rendered = Date.now();
+      if (!moved && shown.rows.length) {
+        scriptedPages.set(page, true);
+      }
+      read = { ...read, ...shown };
+    }
+  }
   for (const [old, entry] of fetchedPages) {
     if (Date.now() - entry.at >= fetchedFor) {
       fetchedPages.delete(old);
     }
   }
-  fetchedPages.set(key, { at: Date.now(), url: url.replace(/[?#].*$/, "").replace(/\/+$/, ""), read });
+  fetchedPages.set(key, { at: Date.now(), url: url.replace(/[?#].*$/, "").replace(/\/+$/, ""), address: url, space: space ?? "", context, watched: fresh || Boolean(known?.watched), etag: response.etag, modified: response.modified, feed: read.feed, fed: known?.fed, rendered, read });
   return read;
 }
 
