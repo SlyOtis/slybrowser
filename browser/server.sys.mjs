@@ -319,12 +319,12 @@ async function getTabMetadata({ id }) {
 const pageWait = { html: 2500, query: 6000, click: 6000 };
 const pageLoad = 30000;
 
-async function postPage(name, { url, space, selectors, selector, version, rendered = false }) {
+async function postPage(name, { url, space, selectors, selector, version, watcher, rendered = false }) {
   if (!url) {
     throw new Error("name the url of the page");
   }
   if (name === "query" && !rendered) {
-    return getFetchedPage({ url, space, selectors, version, fresh: true });
+    return getFetchedPage({ url, space, selectors, version, watcher, fresh: true });
   }
   const win = browserWindow();
   const passing = name !== "click";
@@ -363,15 +363,31 @@ async function postPage(name, { url, space, selectors, selector, version, render
 
 const fetchedFor = 300000;
 const scriptedPages = new Map();
+const volatileText = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\b[0-9A-F]+(?::[0-9A-F]+){4}\b|[A-Za-z0-9+_-]{40,}={0,2}|since=\d+/gi;
 
-async function getFetchedPage({ url, space, selectors, pattern = "", version = "", fresh = false }) {
+function getTextHash(text) {
+  let hash = 2166136261;
+  for (let at = 0; at < text.length; at++) {
+    hash = Math.imul(hash ^ text.charCodeAt(at), 16777619) >>> 0;
+  }
+  return hash.toString(16);
+}
+
+async function getFetchedPage({ url, space, selectors, pattern = "", version = "", fresh = false, watcher = "" }) {
   if (!url) {
     throw new Error("name the url of the page");
   }
   const key = JSON.stringify([space ?? "", url.replace(/#.*$/, ""), selectors ?? null, pattern, version]);
   const known = fetchedPages.get(key);
+  const answer = (entry, status = entry.read.status) => {
+    const unchanged = Boolean(watcher) && entry.seen[watcher] === entry.digest;
+    if (watcher) {
+      entry.seen[watcher] = entry.digest;
+    }
+    return { ...entry.read, status, unchanged };
+  };
   if (known && !fresh && Date.now() - known.at < fetchedFor) {
-    return known.read;
+    return answer(known);
   }
   const win = browserWindow();
   const context = getSpaceContext(win, space);
@@ -379,32 +395,34 @@ async function getFetchedPage({ url, space, selectors, pattern = "", version = "
   const scripted = scriptedPages.get(page);
   let rendered = known?.rendered ?? 0;
   if (known && scripted && Date.now() - rendered < fetchedFor) {
-    return known.read;
+    return answer(known);
   }
   const response = await getPageResponse(url, context, known ?? {});
-  if (response.status === 304 && known) {
-    known.at = Date.now();
-    return { ...known.read, status: 304 };
-  }
-  let read = { ...(await pageScript({ name: "parse", url: response.url, html: response.text, selectors, pattern, version }, win)), status: response.status };
-  const where = address => {
-    const parsed = URL.parse(address);
-    return parsed ? `${parsed.host}${parsed.pathname.replace(/\/+$/, "")}` : address;
-  };
-  const moved = where(read.url) !== where(url);
-  if (read.rows.length && !moved && scripted === undefined) {
-    scriptedPages.set(page, false);
-  }
-  if (fresh && (moved || (!read.rows.length && scripted !== false))) {
-    if (!moved && known && Date.now() - rendered < fetchedFor) {
-      read = { ...known.read, status: read.status };
-    } else {
-      const shown = await postPage("query", { url, space, selectors, version, rendered: true });
-      rendered = Date.now();
-      if (!moved && shown.rows.length) {
-        scriptedPages.set(page, true);
+  const plain = response.status === 304 ? known?.plain : getTextHash(response.text.replace(volatileText, ""));
+  let read;
+  if (known && (response.status === 304 || plain === known.plain)) {
+    read = { ...known.read, status: response.status };
+  } else {
+    read = { ...(await pageScript({ name: "parse", url: response.url, html: response.text, selectors, pattern, version }, win)), status: response.status };
+    const where = address => {
+      const parsed = URL.parse(address);
+      return parsed ? `${parsed.host}${parsed.pathname.replace(/\/+$/, "")}` : address;
+    };
+    const moved = where(read.url) !== where(url);
+    if (read.rows.length && !moved && scripted === undefined) {
+      scriptedPages.set(page, false);
+    }
+    if (fresh && (moved || (!read.rows.length && scripted !== false))) {
+      if (!moved && known && Date.now() - rendered < fetchedFor) {
+        read = { ...known.read, status: read.status };
+      } else {
+        const shown = await postPage("query", { url, space, selectors, version, rendered: true });
+        rendered = Date.now();
+        if (!moved && shown.rows.length) {
+          scriptedPages.set(page, true);
+        }
+        read = { ...read, ...shown };
       }
-      read = { ...read, ...shown };
     }
   }
   for (const [old, entry] of fetchedPages) {
@@ -412,8 +430,9 @@ async function getFetchedPage({ url, space, selectors, pattern = "", version = "
       fetchedPages.delete(old);
     }
   }
-  fetchedPages.set(key, { at: Date.now(), url: url.replace(/[?#].*$/, "").replace(/\/+$/, ""), address: url, space: space ?? "", context, watched: fresh || Boolean(known?.watched), etag: response.etag, modified: response.modified, feed: read.feed, fed: known?.fed, rendered, read });
-  return read;
+  const entry = { at: Date.now(), url: url.replace(/[?#].*$/, "").replace(/\/+$/, ""), address: url, space: space ?? "", context, watched: fresh || Boolean(known?.watched), etag: response.etag || known?.etag, modified: response.modified || known?.modified, feed: read.feed, fed: known?.fed, rendered, plain, digest: getTextHash(JSON.stringify([read.version ?? "", read.rows])), seen: known?.seen ?? {}, read };
+  fetchedPages.set(key, entry);
+  return answer(entry, read.status);
 }
 
 function getFolders({ space }) {

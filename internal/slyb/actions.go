@@ -534,14 +534,15 @@ func (action Action) getProblems(catalogue map[string]CatalogueNode) []string {
 }
 
 type actionHost struct {
-	ctx     context.Context
-	dry     bool
-	action  Action
-	data    map[string]any
-	titles  map[string]string
-	mu      sync.Mutex
-	effects []map[string]any
-	emitted []TriggerCall
+	ctx       context.Context
+	dry       bool
+	action    Action
+	data      map[string]any
+	titles    map[string]string
+	mu        sync.Mutex
+	effects   []map[string]any
+	emitted   []TriggerCall
+	unchanged map[string]bool
 }
 
 func toObject(value any) (tengo.Object, error) {
@@ -585,6 +586,32 @@ func textList(values []any) []string {
 		}
 	}
 	return out
+}
+
+func (host *actionHost) watcher(placed *ActionNode) string {
+	if placed == nil || host.dry {
+		return ""
+	}
+	return host.action.ID + " " + placed.ID
+}
+
+func (host *actionHost) putNodeRead(placed *ActionNode, unchanged bool) {
+	if placed == nil {
+		return
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if host.unchanged == nil {
+		host.unchanged = map[string]bool{}
+	}
+	before, read := host.unchanged[placed.ID]
+	host.unchanged[placed.ID] = unchanged && (!read || before)
+}
+
+func (host *actionHost) getNodeUnchanged(id string) bool {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return host.unchanged[id]
 }
 
 func (host *actionHost) workspace() string {
@@ -641,7 +668,7 @@ func (host *actionHost) helpers(placed *ActionNode) script.Helpers {
 			}
 			return toObject(content)
 		}},
-		{Name: "query", Signature: "query(url string, selectors map) => array", Group: "browser", Description: "The rows of a page, requested again with the workspace's login and read with css selectors: row matches each item, every other key is a selector inside the row and becomes a field, its text or with selector@attribute that attribute. A page that answers unchanged keeps its rows; one that lists nothing without its script, or sends to a sign in, is opened once in a background tab, read and closed.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
+		{Name: "query", Signature: "query(url string, selectors map) => array", Group: "browser", Description: "The rows of a page, requested again with the workspace's login and read with css selectors: row matches each item, every other key is a selector inside the row and becomes a field, its text or with selector@attribute that attribute. A page that answers unchanged, or lists the same rows as at the last run, keeps its rows and the nodes after it are skipped; one that lists nothing without its script, or sends to a sign in, is opened once in a background tab, read and closed.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
 			address := textArg(args, 0)
 			selectors := map[string]any{}
 			if len(args) > 1 {
@@ -659,13 +686,14 @@ func (host *actionHost) helpers(placed *ActionNode) script.Helpers {
 			if len(args) > 1 {
 				selectors, _ = script.ToGo(args[1]).(map[string]any)
 			}
-			read, err := getPage(ctx, "page.fetch", map[string]any{"url": address, "space": host.workspace(), "selectors": selectors, "pattern": textArg(args, 2)})
+			read, err := getPage(ctx, "page.fetch", map[string]any{"url": address, "space": host.workspace(), "selectors": selectors, "pattern": textArg(args, 2), "watcher": host.watcher(placed)})
 			if err == nil && read.Status >= 400 {
 				err = fmt.Errorf("%s answered %d", address, read.Status)
 			}
 			if err != nil {
 				return nil, err
 			}
+			host.putNodeRead(placed, read.Unchanged)
 			return toObject(read.Rows)
 		}},
 		{Name: "github", Signature: "github(repo string, kind string) => array", Group: "sources", Description: "The open pull requests (kind pr) or issues (kind issue) of a GitHub repository, read in the browser with the workspace's login.", Fn: func(ctx context.Context, args ...tengo.Object) (tengo.Object, error) {
@@ -897,6 +925,9 @@ func getRunNodes(executed exec.ExecutionGraph, into *[]RunNode, seen map[string]
 		if entry.Type == exec.ExecutionNodeTypeNode && !seen[id.String()] && (ended || entry.Error != nil) {
 			seen[id.String()] = true
 			made := RunNode{ID: id.String(), Status: "ok", Result: entry.Result}
+			if unchanged, _ := entry.Meta["unchanged"].(bool); unchanged {
+				made.Status = "unchanged"
+			}
 			if seconds, ok := entry.Meta["run_time"].(float64); ok {
 				made.DurationMs = int64(seconds * 1000)
 			}
@@ -973,6 +1004,7 @@ func postActionRun(ctx context.Context, action Action, catalogue map[string]Cata
 		inputs[id] = shaped
 		return shaped
 	}
+	skipped := map[*exec.ExecutionNode]string{}
 	nctx := node.Context{Context: ctx, Helpers: host.helpers(nil), Dry: call.Dry, CodeTimeout: actionCodeTimeout}
 	runner := func(runCtx context.Context, made graph.Node, entry *exec.ExecutionNode, data any) error {
 		scoped := nctx
@@ -988,10 +1020,22 @@ func postActionRun(ctx context.Context, action Action, catalogue map[string]Cata
 		if err != nil && entry.Error == nil {
 			entry.Error = &exec.GraphError{Message: err.Error(), Type: exec.GraphErrorTypeNode}
 		}
+		if call.Trigger == TriggerInterval && entry.Error == nil && entry.Graph != nil && host.getNodeUnchanged(made.ID.String()) {
+			entry.Meta["unchanged"] = true
+			mu.Lock()
+			for _, link := range *entry.Graph {
+				skipped[link] = link.Kind
+				link.Kind = string(graph.LinkTypeError)
+			}
+			mu.Unlock()
+		}
 		return nil
 	}
 	if err := exec.Run(ctx, exec.Session{Graph: executed, Nodes: nodes, Data: call.Data, Runner: runner}); err != nil {
 		return finish(err)
+	}
+	for link, kind := range skipped {
+		link.Kind = kind
 	}
 	getRunNodes(executed, &run.Nodes, map[string]bool{})
 	sort.SliceStable(run.Nodes, func(a, b int) bool { return run.Nodes[a].ID < run.Nodes[b].ID })
@@ -1255,12 +1299,13 @@ func checkNodeCode(kind, code string) error {
 }
 
 type pageRead struct {
-	URL     string           `json:"url"`
-	Status  int              `json:"status"`
-	Version string           `json:"version"`
-	Title   string           `json:"title"`
-	HTML    string           `json:"html"`
-	Rows    []map[string]any `json:"rows"`
+	URL       string           `json:"url"`
+	Status    int              `json:"status"`
+	Version   string           `json:"version"`
+	Title     string           `json:"title"`
+	HTML      string           `json:"html"`
+	Rows      []map[string]any `json:"rows"`
+	Unchanged bool             `json:"unchanged"`
 }
 
 func pageMoved(asked, opened string) bool {
@@ -1465,15 +1510,17 @@ func (host *actionHost) getRows(ctx context.Context, placed *ActionNode, address
 		}
 		entry = catalogue[placed.Node]
 	}
-	params := map[string]any{"url": address, "space": workspace, "selectors": selectors}
+	params := map[string]any{"url": address, "space": workspace, "selectors": selectors, "watcher": host.watcher(placed)}
 	if entry.Version != nil {
 		params["version"] = entry.Version.Selector
 	}
 	read, err := getPage(ctx, "page.query", params)
 	if err != nil || entry.Version == nil {
+		host.putNodeRead(placed, read.Unchanged)
 		return read.Rows, err
 	}
 	kept := func(rows []map[string]any, version string, rewritten bool) ([]map[string]any, error) {
+		host.putNodeRead(placed, read.Unchanged && !rewritten)
 		if rewritten || entry.Version.Value != version {
 			entry.Version.Value = version
 			if err := putCatalogueNode(entry); err != nil {
