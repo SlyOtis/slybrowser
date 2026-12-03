@@ -131,6 +131,7 @@ const handlers = {
   "tab.update": putTab,
   "tab.delete": deleteTabs,
   "tab.content": getTabContent,
+  "tab.read": postTabRead,
   "tab.metadata": getTabMetadata,
   "page.html": params => postPage("html", params),
   "page.query": params => postPage("query", params),
@@ -138,6 +139,7 @@ const handlers = {
   "page.fetch": getFetchedPage,
   "folder.get": getFolders,
   "groups.reload": putGroups,
+  "settings.reload": putSettings,
   "live.reload": putLive,
   "actions.reload": putActions,
   "group.open": postGroupOpen,
@@ -273,6 +275,41 @@ async function getTabContent({ id }) {
   return { ...describeTab(tab), text: result?.text ?? "" };
 }
 
+const readSettle = 1500;
+
+async function postTabRead({ url, space, wait = 0 }) {
+  if (!url) {
+    throw new Error("name the url to read");
+  }
+  const win = browserWindow();
+  const tab = win.gBrowser.addTrustedTab(url, { inBackground: true, skipAnimation: true, userContextId: getSpaceContext(win, space) });
+  tab.setAttribute("sly-held", url);
+  tab._slyUsed = Date.now();
+  try {
+    if (space) {
+      win.gZenWorkspaces.moveTabToWorkspace(tab, space);
+    }
+    const pause = ms => new Promise(resolve => win.setTimeout(resolve, ms));
+    const until = Date.now() + pageLoad;
+    await pause(400);
+    while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
+      if (Date.now() > until) {
+        throw new Error(`${url} did not finish loading`);
+      }
+      await pause(200);
+    }
+    await pause(readSettle + wait);
+    const global = tab.linkedBrowser.browsingContext?.currentWindowGlobal;
+    if (!global) {
+      throw new Error(`${url} has no loaded page`);
+    }
+    const result = await global.getActor("PageExtractor").getText({});
+    return { url, final: tabUrl(tab), title: tab.label, text: result?.text ?? "" };
+  } finally {
+    win.gBrowser.removeTab(tab);
+  }
+}
+
 async function getTabMetadata({ id }) {
   const { tab, actor } = pageExtractor(id);
   return { ...describeTab(tab), metadata: (await actor.getPageMetadata()) ?? {} };
@@ -328,6 +365,7 @@ async function getFetchedPage({ url, space, selectors, pattern = "" }) {
   const context = getSpaceContext(win, space);
   const near = tab => !tab.hasAttribute("pending") && tab.userContextId === context && (!space || tab.getAttribute("zen-workspace-id") === space) && URL.parse(tabUrl(tab))?.origin === origin;
   const tab = realTabs(win).filter(near).sort((a, b) => b.hasAttribute("sly-held") - a.hasAttribute("sly-held"))[0] ?? postHeldTab(win, `${origin}/`, space).tab;
+  tab._slyUsed = Date.now();
   const until = Date.now() + pageLoad;
   while (tab.linkedBrowser.webProgress?.isLoadingDocument || tab.linkedBrowser.currentURI?.spec === "about:blank") {
     if (Date.now() > until) {
@@ -640,6 +678,11 @@ async function putLive() {
   await State.loadLive();
   refreshWindows();
   return { live: State.live.length };
+}
+
+async function putSettings() {
+  await State.loadSettings();
+  return State.settings.idle;
 }
 
 async function putGroups() {

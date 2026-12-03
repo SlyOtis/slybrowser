@@ -60,6 +60,7 @@ func main() {
 		slyb.NewEvalCommand(),
 		slyb.NewRestartCommand(),
 		slyb.NewRemoteCommand(),
+		slyb.NewSettingsCommand(),
 		slyb.NewBrowserCommand(slybrowser.Assets),
 		slyb.NewInstallCommand(slybrowser.Browser, slybrowser.Assets),
 	)

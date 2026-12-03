@@ -173,6 +173,7 @@ export function postLazyTab(win, { url, title }, space, { pinned = true } = {}) 
 export function postHeldTab(win, url, space) {
   const held = realTabs(win).find(tab => tab.getAttribute("sly-held") === url && (!space || tab.getAttribute("zen-workspace-id") === space));
   if (held && !held.hasAttribute("pending")) {
+    held._slyUsed = Date.now();
     return { tab: held, made: false };
   }
   if (held) {
@@ -185,6 +186,7 @@ export function postHeldTab(win, url, space) {
   win.gBrowser.pinTab(tab);
   lazy.SessionStore.setCustomTabValue(tab, "sly-held", url);
   tab.setAttribute("sly-held", url);
+  tab._slyUsed = Date.now();
   return { tab, made: true };
 }
 

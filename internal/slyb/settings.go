@@ -6,9 +6,37 @@ import (
 	"path/filepath"
 )
 
+type Idle struct {
+	UnloadAfterMinutes           int `json:"unload_after_minutes"`
+	BackgroundUnloadAfterMinutes int `json:"background_unload_after_minutes"`
+	UnloadEveryMinutes           int `json:"unload_every_minutes"`
+	AwayAfterMinutes             int `json:"away_after_minutes"`
+	BackgroundAfterSeconds       int `json:"background_after_seconds"`
+	HeldPauseAfterMinutes        int `json:"held_pause_after_minutes"`
+	MemoryPressureAfterMinutes   int `json:"memory_pressure_after_minutes"`
+}
+
 type Settings struct {
 	Slyb   string `json:"slyb"`
 	Claude string `json:"claude"`
+	Idle   Idle   `json:"idle"`
+}
+
+func (idle Idle) filled() Idle {
+	for field, value := range map[*int]int{
+		&idle.UnloadAfterMinutes:           60,
+		&idle.BackgroundUnloadAfterMinutes: 10,
+		&idle.UnloadEveryMinutes:           5,
+		&idle.AwayAfterMinutes:             5,
+		&idle.BackgroundAfterSeconds:       30,
+		&idle.HeldPauseAfterMinutes:        15,
+		&idle.MemoryPressureAfterMinutes:   10,
+	} {
+		if *field == 0 {
+			*field = value
+		}
+	}
+	return idle
 }
 
 func settingsPath() (string, error) {
@@ -26,13 +54,15 @@ func GetSettings() (Settings, error) {
 	}
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Settings{}, nil
+		return Settings{Idle: Idle{}.filled()}, nil
 	}
 	if err != nil {
 		return Settings{}, err
 	}
 	var settings Settings
-	return settings, json.Unmarshal(raw, &settings)
+	err = json.Unmarshal(raw, &settings)
+	settings.Idle = settings.Idle.filled()
+	return settings, err
 }
 
 func PutSettings(settings Settings) error {

@@ -146,7 +146,12 @@ func PostInstall(profile string, browser fs.FS) (Installed, error) {
 		return Installed{}, err
 	}
 	claude, _ := exec.LookPath("claude")
-	if err := PutSettings(Settings{Slyb: executable, Claude: claude}); err != nil {
+	settings, err := GetSettings()
+	if err != nil {
+		return Installed{}, err
+	}
+	settings.Slyb, settings.Claude = executable, claude
+	if err := PutSettings(settings); err != nil {
 		return Installed{}, err
 	}
 	rules, err := organizationPath()

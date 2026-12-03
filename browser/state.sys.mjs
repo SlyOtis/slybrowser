@@ -41,11 +41,15 @@ export const State = {
   pages: "",
 
   async load() {
-    this.settings = await readJSON(paths.settings, {});
+    await this.loadSettings();
     await this.loadGroups();
     await this.loadProjects();
     await this.loadLive();
     await this.loadTriggers();
+  },
+
+  async loadSettings() {
+    this.settings = await readJSON(paths.settings, {});
   },
 
   async loadGroups() {

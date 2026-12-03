@@ -2,9 +2,11 @@ package slyb
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -162,6 +164,7 @@ func NewTabCommand() *cobra.Command {
 			return run(cmd, "tab.content", map[string]any{"id": args[0]})
 		},
 	})
+	content.AddCommand(newTabContentCreate())
 
 	tab.AddCommand(get, create, update, remove, content)
 	return tab
@@ -368,6 +371,7 @@ func NewRestartCommand() *cobra.Command {
 }
 
 func NewRemoteCommand() *cobra.Command {
+	var servePort int
 	remote := &cobra.Command{Use: "remote", Short: "Make the running Zen available for remote control by a browser automation tool"}
 	remote.AddCommand(&cobra.Command{
 		Use:         "get",
@@ -388,6 +392,15 @@ func NewRemoteCommand() *cobra.Command {
 			return run(cmd, "remote.create", nil)
 		},
 	}, &cobra.Command{
+		Use:     "serve",
+		Short:   "Serve the remote agent to several automation clients at once on 127.0.0.1, each its own websocket, sharing the one session Zen allows",
+		Example: "slyb remote serve --port 9223",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fmt.Fprintf(cmd.ErrOrStderr(), "serving ws://127.0.0.1:%d/session to many clients, upstream %s\n", servePort, remoteUpstream)
+			return NewRemoteProxy(remoteUpstream).Serve(cmd.Context(), servePort)
+		},
+	}, &cobra.Command{
 		Use:         "delete",
 		Short:       "End the held automation session and stop the remote agent this command started",
 		Example:     "slyb remote delete",
@@ -397,6 +410,8 @@ func NewRemoteCommand() *cobra.Command {
 			return run(cmd, "remote.delete", nil)
 		},
 	})
+	serve, _, _ := remote.Find([]string{"serve"})
+	serve.Flags().IntVar(&servePort, "port", 9223, "Loopback port the proxy listens on")
 	return remote
 }
 
@@ -495,4 +510,62 @@ func NewAppsCommand() *cobra.Command {
 	update.Flags().Float64Var(&size, "size", 0, "Tile size in em")
 	apps.AddCommand(update)
 	return apps
+}
+
+func NewSettingsCommand() *cobra.Command {
+	settings := &cobra.Command{Use: "settings", Short: "Read and change the thresholds that decide when Slyb unloads tabs and rests in the background"}
+	settings.AddCommand(&cobra.Command{
+		Use:         "get",
+		Short:       "Show the idle settings: unload ages, the away and background delays, the held tab pause and the memory pressure delay",
+		Example:     "slyb settings get",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{cli.AnnotationMCP: "read"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			current, err := GetSettings()
+			if err != nil {
+				return err
+			}
+			return printValue(cmd, current.Idle)
+		},
+	})
+	update := &cobra.Command{
+		Use:         "update <name> <value>",
+		Short:       "Set one idle setting, in the unit its name ends with, and make the running Slyb read it",
+		Example:     "slyb settings update background_unload_after_minutes 5",
+		Args:        cobra.ExactArgs(2),
+		Annotations: map[string]string{cli.AnnotationMCP: "write"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			current, err := GetSettings()
+			if err != nil {
+				return err
+			}
+			value, err := strconv.Atoi(args[1])
+			if err != nil || value < 1 {
+				return cli.Rejected("the value is a whole number above zero", "slyb settings update unload_after_minutes 60")
+			}
+			fields := map[string]*int{
+				"unload_after_minutes":            &current.Idle.UnloadAfterMinutes,
+				"background_unload_after_minutes": &current.Idle.BackgroundUnloadAfterMinutes,
+				"unload_every_minutes":            &current.Idle.UnloadEveryMinutes,
+				"away_after_minutes":              &current.Idle.AwayAfterMinutes,
+				"background_after_seconds":        &current.Idle.BackgroundAfterSeconds,
+				"held_pause_after_minutes":        &current.Idle.HeldPauseAfterMinutes,
+				"memory_pressure_after_minutes":   &current.Idle.MemoryPressureAfterMinutes,
+			}
+			field, known := fields[args[0]]
+			if !known {
+				return cli.Rejected("no idle setting named "+args[0], "slyb settings get")
+			}
+			*field = value
+			if err := PutSettings(current); err != nil {
+				return err
+			}
+			if _, err := Call(cmd.Context(), "settings.reload", nil); err != nil && !notRunning(err) {
+				return err
+			}
+			return printValue(cmd, current.Idle)
+		},
+	}
+	settings.AddCommand(update)
+	return settings
 }

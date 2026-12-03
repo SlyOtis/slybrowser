@@ -19,9 +19,6 @@ const modesPref = "slybrowser.card-modes";
 const spaceIconsPref = "slybrowser.space-icons";
 const cardsPref = "slybrowser.card-state";
 const rowLimit = 8;
-const unloadAfter = 3600000;
-const unloadEvery = 300000;
-const awayAfter = 300000;
 const quietAttributes = new Set(["busy", "progress", "soundplaying", "muted", "activemedia-blocked", "attention", "titlechanged", "undiscardable"]);
 const userIdle = Cc["@mozilla.org/widget/useridleservice;1"].getService(Ci.nsIUserIdleService);
 const attached = new WeakSet();
@@ -42,30 +39,82 @@ export function attachWindows() {
   }
   Services.obs.addObserver(subject => attach(subject), "browser-delayed-startup-finished");
   lazy.setInterval(() => userAway() || postEvent("interval", {}), 60000);
-  lazy.setInterval(() => unloadIdleTabs().catch(logError), unloadEvery);
+  lazy.setInterval(() => restTick().catch(logError), 60000);
+}
+
+let backgroundSince = 0;
+let unloadedAt = 0;
+let pressedAt = 0;
+let backgroundUnloaded = false;
+
+function idleSetting(name) {
+  return State.settings.idle[name];
 }
 
 function userAway() {
-  return userIdle.idleTime > awayAfter;
+  return userIdle.idleTime > idleSetting("away_after_minutes") * 60000;
 }
 
-async function unloadIdleTabs() {
+function inBackground() {
+  return backgroundSince > 0 && Date.now() - backgroundSince >= idleSetting("background_after_seconds") * 1000;
+}
+
+function noteBackground() {
+  const wins = [...browserWindows()].filter(win => attached.has(win));
+  const front = wins.some(win => Services.focus.activeWindow === win && !win.document.hidden);
+  if (front) {
+    if (backgroundSince) {
+      backgroundSince = 0;
+      backgroundUnloaded = false;
+      for (const win of wins) {
+        if (win._slyStale && !win.document.hidden) {
+          win._slySchedule?.();
+        }
+      }
+    }
+    return;
+  }
+  backgroundSince ||= Date.now();
+}
+
+async function restTick() {
+  noteBackground();
   const now = Date.now();
+  const background = inBackground();
+  if (now - unloadedAt >= idleSetting("unload_every_minutes") * 60000 || (background && !backgroundUnloaded)) {
+    backgroundUnloaded = background;
+    unloadedAt = now;
+    await unloadIdleTabs(background);
+  }
+  const pressure = idleSetting("memory_pressure_after_minutes") * 60000;
+  if (background && now - backgroundSince >= pressure && now - pressedAt >= pressure) {
+    pressedAt = now;
+    Services.obs.notifyObservers(null, "memory-pressure", "low-memory");
+  }
+}
+
+async function unloadIdleTabs(background) {
+  const now = Date.now();
+  const after = idleSetting(background ? "background_unload_after_minutes" : "unload_after_minutes") * 60000;
+  const heldAfter = idleSetting("held_pause_after_minutes") * 60000;
   for (const win of [...browserWindows()].filter(win => attached.has(win))) {
-    const idle = realTabs(win).filter(
-      tab =>
+    const idle = realTabs(win).filter(tab => {
+      const held = tab.hasAttribute("sly-held");
+      const touched = Math.max(tab.lastAccessed || 0, tab._slyMoved ?? 0, tab._slyUsed ?? 0);
+      return (
         !tab.selected &&
         !tab.closing &&
         !tab.hasAttribute("pending") &&
-        !tab.hasAttribute("sly-held") &&
+        (!held || background) &&
         !tab.hasAttribute("zen-essential") &&
         !tab.hasAttribute("soundplaying") &&
         !tab.hasAttribute("sharing") &&
         !tab.hasAttribute("pictureinpicture") &&
         !State.liveItem(tabUrl(tab)) &&
         !(lazy.DevToolsShim.isInitialized() && lazy.DevToolsShim.hasToolboxForTab(tab)) &&
-        now - Math.max(tab.lastAccessed || 0, tab._slyMoved ?? 0) > unloadAfter
-    );
+        now - touched > (held ? heldAfter : after)
+      );
+    });
     for (const tab of idle) {
       await win.gBrowser.prepareDiscardBrowser(tab);
       if (!tab.selected && !tab.closing) {
@@ -487,11 +536,14 @@ function attach(win) {
   }).observe(win.gURLBar, { attributes: true, attributeFilter: ["zen-newtab"] });
   const noteFocus = () => recordFocus(win);
   win.addEventListener("activate", () => win.setTimeout(() => sampleSidebar(win).catch(logError), 400));
+  for (const event of ["activate", "deactivate", "visibilitychange"]) {
+    win.addEventListener(event, noteBackground);
+  }
   for (const event of ["TabSelect", "TabAttrModified", "activate", "deactivate", "visibilitychange"]) {
     win.addEventListener(event, noteFocus);
   }
-  win.setInterval(() => recordFocus(win, true), 60000);
-  win.setInterval(() => userAway() || watchHeld(win).catch(logError), 10000);
+  win.setInterval(() => inBackground() || recordFocus(win, true), 60000);
+  win.setInterval(() => userAway() || inBackground() || watchHeld(win).catch(logError), 10000);
   win.addEventListener("TabSelect", () => noteInteraction(win, win.gBrowser.selectedTab));
   win.addEventListener("TabClose", event => noteInteraction(win, event.target));
   win.addEventListener("TabSelect", () => postEvent("tab.selected", tabEvent(win.gBrowser.selectedTab)));
@@ -1051,6 +1103,9 @@ async function findIcon(win, origin) {
 }
 
 async function resolveIcons(win) {
+  if (inBackground()) {
+    return;
+  }
   await loadIcons();
   const origins = [...iconQueue].filter(origin => !siteIcons.has(origin)).slice(0, 24);
   iconQueue.clear();
