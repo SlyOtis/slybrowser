@@ -1,4 +1,4 @@
-import { State, logError, paths, runSlyb as runSlybCommand } from "resource://slybrowser/state.sys.mjs";
+import { State, logError, paths, readPipe, runSlyb as runSlybCommand } from "resource://slybrowser/state.sys.mjs";
 import { pageScript } from "resource://slybrowser/page.sys.mjs";
 import { browserWindows, dimmedColors, fetchedPages, getSpaceContext, isPopup, loginColors, loginContext, pinnedPref, postOpenPage, postTabScript, putSpaceLook, putTabContext, realTabs, tabId, tabLogin, tabUrl, themeFromColors, themeOpacity } from "resource://slybrowser/tabs.sys.mjs";
 
@@ -10,6 +10,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   setInterval: "resource://gre/modules/Timer.sys.mjs",
   ContextualIdentityService: "moz-src:///toolkit/components/contextualidentity/ContextualIdentityService.sys.mjs",
   SessionStore: "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
+  Subprocess: "resource://gre/modules/Subprocess.sys.mjs",
   DevToolsShim: "chrome://devtools-startup/content/DevToolsShim.sys.mjs",
   gZenSpaceRoutingManager: "resource:///modules/zen/spacerouting/ZenSpaceRoutingManager.sys.mjs",
 });
@@ -40,11 +41,18 @@ export function attachWindows() {
   Services.obs.addObserver(subject => attach(subject), "browser-delayed-startup-finished");
   lazy.setInterval(() => userAway() || postEvent("interval", {}), 60000);
   lazy.setInterval(() => restTick().catch(logError), 60000);
+  Services.obs.addObserver((subject, topic, data) => {
+    if (!notifying && String(data).startsWith("low-memory") && Date.now() - relievedAt >= 60000) {
+      unloadForMemory(true).catch(logError);
+    }
+  }, "memory-pressure");
 }
 
 let backgroundSince = 0;
 let unloadedAt = 0;
 let pressedAt = 0;
+let relievedAt = 0;
+let notifying = false;
 let backgroundUnloaded = false;
 
 function idleSetting(name) {
@@ -86,10 +94,47 @@ async function restTick() {
     unloadedAt = now;
     await unloadIdleTabs(background);
   }
+  const pressed = (await getFreeMemoryPercent()) <= idleSetting("memory_pressure_free_percent");
+  await unloadForMemory(pressed);
   const pressure = idleSetting("memory_pressure_after_minutes") * 60000;
-  if (background && now - backgroundSince >= pressure && now - pressedAt >= pressure) {
+  if (pressed || (background && now - backgroundSince >= pressure && now - pressedAt >= pressure)) {
     pressedAt = now;
-    Services.obs.notifyObservers(null, "memory-pressure", "low-memory");
+    notifying = true;
+    try {
+      Services.obs.notifyObservers(null, "memory-pressure", "low-memory");
+    } finally {
+      notifying = false;
+    }
+  }
+}
+
+async function getFreeMemoryPercent() {
+  const proc = await lazy.Subprocess.call({ command: "/usr/sbin/sysctl", arguments: ["-n", "kern.memorystatus_level"], stderr: "pipe" });
+  const [output] = await Promise.all([readPipe(proc.stdout), proc.wait()]);
+  return Number.parseInt(output, 10);
+}
+
+function unloadable(tab) {
+  return (
+    !tab.selected &&
+    !tab.closing &&
+    !tab.hasAttribute("pending") &&
+    !tab.hasAttribute("soundplaying") &&
+    !tab.hasAttribute("sharing") &&
+    !tab.hasAttribute("pictureinpicture") &&
+    !(lazy.DevToolsShim.isInitialized() && lazy.DevToolsShim.hasToolboxForTab(tab))
+  );
+}
+
+async function discardTab(win, tab, size) {
+  await win.gBrowser.prepareDiscardBrowser(tab);
+  if (unloadable(tab)) {
+    if (size) {
+      tab.setAttribute("sly-offloaded", String(size));
+    } else {
+      tab.removeAttribute("sly-offloaded");
+    }
+    win.gBrowser.discardBrowser(tab);
   }
 }
 
@@ -101,26 +146,39 @@ async function unloadIdleTabs(background) {
     const idle = realTabs(win).filter(tab => {
       const held = tab.hasAttribute("sly-held");
       const touched = Math.max(tab.lastAccessed || 0, tab._slyMoved ?? 0, tab._slyUsed ?? 0);
-      return (
-        !tab.selected &&
-        !tab.closing &&
-        !tab.hasAttribute("pending") &&
-        (!held || background) &&
-        !tab.hasAttribute("zen-essential") &&
-        !tab.hasAttribute("soundplaying") &&
-        !tab.hasAttribute("sharing") &&
-        !tab.hasAttribute("pictureinpicture") &&
-        !State.liveItem(tabUrl(tab)) &&
-        !(lazy.DevToolsShim.isInitialized() && lazy.DevToolsShim.hasToolboxForTab(tab)) &&
-        now - touched > (held ? heldAfter : after)
-      );
+      return unloadable(tab) && (!held || background) && !tab.hasAttribute("zen-essential") && !State.liveItem(tabUrl(tab)) && now - touched > (held ? heldAfter : after);
     });
     for (const tab of idle) {
-      await win.gBrowser.prepareDiscardBrowser(tab);
-      if (!tab.selected && !tab.closing) {
-        win.gBrowser.discardBrowser(tab);
-      }
+      await discardTab(win, tab, 0);
     }
+  }
+}
+
+async function unloadForMemory(pressed) {
+  relievedAt = Date.now();
+  const info = await ChromeUtils.requestProcInfo();
+  const memory = new Map(info.children.map(child => [child.pid, child.memory]));
+  const loaded = [...browserWindows()]
+    .filter(win => attached.has(win))
+    .flatMap(win => realTabs(win).filter(tab => !tab.hasAttribute("pending")).map(tab => ({ win, tab, pid: tab.linkedBrowser.browsingContext?.currentWindowGlobal?.osPid })));
+  const hosted = new Map();
+  for (const { pid } of loaded) {
+    hosted.set(pid, (hosted.get(pid) ?? 0) + 1);
+  }
+  const limit = idleSetting("tab_memory_limit_mb") * 1048576;
+  const onApp = (win, tab) => {
+    const space = win.gZenWorkspaces.activeWorkspace;
+    return tab.getAttribute("zen-workspace-id") === space && (tab.hasAttribute("zen-essential") || pinnedApps(space).some(app => app.url === tabUrl(tab) || app.url === tab.getAttribute("sly-page")));
+  };
+  const heavy = loaded
+    .map(entry => ({ ...entry, size: Math.round((memory.get(entry.pid) ?? 0) / hosted.get(entry.pid)) }))
+    .filter(({ win, tab, size }) => (pressed || size > limit) && unloadable(tab) && !onApp(win, tab))
+    .sort((a, b) => b.size - a.size || a.tab.lastAccessed - b.tab.lastAccessed);
+  for (const { win, tab, size } of heavy) {
+    await discardTab(win, tab, size);
+  }
+  for (const win of new Set(heavy.map(entry => entry.win))) {
+    win._slySchedule?.();
   }
 }
 
@@ -327,7 +385,12 @@ function attach(win) {
         });
         return item;
       });
-      top.append(element(doc, "label", "sly-overflow-header", { value: "Workspaces" }), addSpace, element(doc, "toolbarseparator"), element(doc, "label", "sly-overflow-header", { value: "Unsorted pages" }), ...unsorted, element(doc, "toolbarseparator"));
+      const settings = element(doc, "toolbarbutton", "subviewbutton subviewbutton-iconic", { label: "Memory and idle…", tooltiptext: "When Slyb unloads tabs, how much memory a tab may hold and when it rests" });
+      settings.addEventListener("command", () => {
+        doc.getElementById("widget-overflow")?.hidePopup();
+        openSettingsDialog(win);
+      });
+      top.append(element(doc, "label", "sly-overflow-header", { value: "Workspaces" }), addSpace, element(doc, "toolbarseparator"), element(doc, "label", "sly-overflow-header", { value: "Unsorted pages" }), ...unsorted, element(doc, "toolbarseparator"), element(doc, "label", "sly-overflow-header", { value: "Settings" }), settings, element(doc, "toolbarseparator"));
       list.before(top);
     }
     list?.querySelectorAll(".sly-overflow-header").forEach(header => header.remove());
@@ -468,6 +531,7 @@ function attach(win) {
   );
   win.addEventListener("TabSelect", () => {
     delete win.gBrowser.selectedTab._slyUnloaded;
+    win.gBrowser.selectedTab.removeAttribute("sly-offloaded");
     applyTheme(win).catch(logError);
     win._slyLand = null;
     markLanding(win);
@@ -1337,9 +1401,10 @@ function renderRow(win, space, card, page, stats, openByUrl) {
   row.toggleAttribute("unverified", !!page.unverified);
   row.toggleAttribute("sly-handled", !!page.handled_at);
   const label = page.search ?? (page.title || stats.get(page.url)?.title || page.url.replace(/^https?:\/\/(www\.)?/, ""));
+  const offloaded = tab?.hasAttribute("pending") ? Number(tab.getAttribute("sly-offloaded")) : 0;
   row.append(
     iconImage(doc, "sly-card-icon", pageIcon(page, tab)),
-    element(doc, "label", "sly-card-label", { value: label, crop: "end", flex: "1", tooltiptext: page.search ? `Search for ${page.search}\n${page.url}` : `${label}\n${page.url}${page.rule ? `\nPlaced by the rule ${page.rule_name || page.rule}` : ""}` })
+    element(doc, "label", "sly-card-label", { value: label, crop: "end", flex: "1", tooltiptext: page.search ? `Search for ${page.search}\n${page.url}` : `${label}\n${page.url}${page.rule ? `\nPlaced by the rule ${page.rule_name || page.rule}` : ""}${offloaded ? `\nUnloaded for memory, it held ${offloaded >= 1073741824 ? `${(offloaded / 1073741824).toFixed(1)} GB` : `${Math.round(offloaded / 1048576)} MB`}` : ""}` })
   );
   const live = page.url && !page.liveChild ? State.liveItem(page.url) : null;
   if (live) {
@@ -2680,6 +2745,54 @@ function dialogPanel(doc) {
     doc.getElementById("mainPopupSet").append(panel);
   }
   return panel;
+}
+
+const idleLabels = {
+  unload_after_minutes: "Unload a tab unused for, in minutes",
+  background_unload_after_minutes: "Unload a tab unused for, while Slyb is in the background, in minutes",
+  unload_every_minutes: "Look for unused tabs every, in minutes",
+  away_after_minutes: "You count as away after, in minutes",
+  background_after_seconds: "Slyb counts as in the background after, in seconds",
+  held_pause_after_minutes: "Unload pages actions hold after, in the background, in minutes",
+  memory_pressure_after_minutes: "Free memory in the background every, in minutes",
+  tab_memory_limit_mb: "Unload a tab that holds more than, in MB",
+  memory_pressure_free_percent: "Unload every unused tab when free memory falls to, in percent",
+};
+
+function openSettingsDialog(win) {
+  const doc = win.document;
+  const panel = dialogPanel(doc);
+  const fields = Object.entries(idleLabels).map(([name, label]) => {
+    const input = doc.createElementNS("http://www.w3.org/1999/xhtml", "input");
+    input.className = "sly-space-name";
+    input.type = "number";
+    input.min = "1";
+    input.value = String(idleSetting(name));
+    return { name, input, label: element(doc, "label", "sly-field-label", { value: label }) };
+  });
+  const cancel = element(doc, "button", "sly-icon-button", { label: "Cancel" });
+  cancel.addEventListener("command", () => panel.hidePopup());
+  const save = element(doc, "button", "sly-icon-button sly-primary-button", { label: "Save" });
+  save.addEventListener("command", () => {
+    panel.hidePopup();
+    (async () => {
+      for (const { name, input } of fields) {
+        const value = Math.round(Number(input.value));
+        if (value >= 1 && value !== idleSetting(name)) {
+          await runSlybCommand(["settings", "update", name, String(value)]);
+        }
+      }
+    })().catch(logError);
+  });
+  const footer = element(doc, "hbox", "sly-icon-footer");
+  footer.append(cancel, save);
+  panel.replaceChildren(
+    element(doc, "label", "sly-icon-title", { value: "Memory and idle" }),
+    Object.assign(element(doc, "description", "sly-icon-hint"), { textContent: "The same settings as slyb settings, kept in settings.json." }),
+    ...fields.flatMap(field => [field.label, field.input]),
+    footer
+  );
+  panel.openPopupAtScreen(Math.round(win.mozInnerScreenX + win.innerWidth / 2 - 170), Math.round(win.mozInnerScreenY + win.innerHeight / 8), false);
 }
 
 function openSpaceDialog(win) {

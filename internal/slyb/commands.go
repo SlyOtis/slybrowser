@@ -516,7 +516,7 @@ func NewSettingsCommand() *cobra.Command {
 	settings := &cobra.Command{Use: "settings", Short: "Read and change the thresholds that decide when Slyb unloads tabs and rests in the background"}
 	settings.AddCommand(&cobra.Command{
 		Use:         "get",
-		Short:       "Show the idle settings: unload ages, the away and background delays, the held tab pause and the memory pressure delay",
+		Short:       "Show the idle settings: unload ages, the away and background delays, the held tab pause, the memory pressure delay, the memory a tab may hold and the free memory that counts as pressure",
 		Example:     "slyb settings get",
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{cli.AnnotationMCP: "read"},
@@ -551,6 +551,8 @@ func NewSettingsCommand() *cobra.Command {
 				"background_after_seconds":        &current.Idle.BackgroundAfterSeconds,
 				"held_pause_after_minutes":        &current.Idle.HeldPauseAfterMinutes,
 				"memory_pressure_after_minutes":   &current.Idle.MemoryPressureAfterMinutes,
+				"tab_memory_limit_mb":             &current.Idle.TabMemoryLimitMB,
+				"memory_pressure_free_percent":    &current.Idle.MemoryPressureFreePercent,
 			}
 			field, known := fields[args[0]]
 			if !known {

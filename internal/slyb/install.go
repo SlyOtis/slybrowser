@@ -43,6 +43,8 @@ var prefs = []string{
 	`user_pref("zen.theme.border-radius", 10);`,
 	`user_pref("zen.theme.acrylic-sidebar", true);`,
 	`user_pref("zen.tabs.show-newtab-vertical", false);`,
+	`user_pref("dom.ipc.processCount.webIsolated", 1);`,
+	`user_pref("dom.ipc.processPrelaunch.enabled", false);`,
 }
 
 type Installed struct {

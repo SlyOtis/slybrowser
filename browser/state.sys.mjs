@@ -321,7 +321,7 @@ ChromeUtils.defineESModuleGetters(lazyRun, {
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
-async function readPipe(pipe) {
+export async function readPipe(pipe) {
   let text = "";
   for (let chunk = await pipe.readString(); chunk; chunk = await pipe.readString()) {
     text += chunk;

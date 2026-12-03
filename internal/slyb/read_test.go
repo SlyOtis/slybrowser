@@ -18,7 +18,7 @@ func TestReadFileName(t *testing.T) {
 
 func TestIdleDefaults(t *testing.T) {
 	idle := Idle{BackgroundUnloadAfterMinutes: 3}.filled()
-	if idle.BackgroundUnloadAfterMinutes != 3 || idle.UnloadAfterMinutes != 60 || idle.MemoryPressureAfterMinutes != 10 {
+	if idle.BackgroundUnloadAfterMinutes != 3 || idle.UnloadAfterMinutes != 60 || idle.MemoryPressureAfterMinutes != 10 || idle.TabMemoryLimitMB != 1024 || idle.MemoryPressureFreePercent != 15 {
 		t.Fatalf("got %+v", idle)
 	}
 }

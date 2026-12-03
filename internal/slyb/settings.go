@@ -14,6 +14,8 @@ type Idle struct {
 	BackgroundAfterSeconds       int `json:"background_after_seconds"`
 	HeldPauseAfterMinutes        int `json:"held_pause_after_minutes"`
 	MemoryPressureAfterMinutes   int `json:"memory_pressure_after_minutes"`
+	TabMemoryLimitMB             int `json:"tab_memory_limit_mb"`
+	MemoryPressureFreePercent    int `json:"memory_pressure_free_percent"`
 }
 
 type Settings struct {
@@ -31,6 +33,8 @@ func (idle Idle) filled() Idle {
 		&idle.BackgroundAfterSeconds:       30,
 		&idle.HeldPauseAfterMinutes:        15,
 		&idle.MemoryPressureAfterMinutes:   10,
+		&idle.TabMemoryLimitMB:             1024,
+		&idle.MemoryPressureFreePercent:    15,
 	} {
 		if *field == 0 {
 			*field = value
