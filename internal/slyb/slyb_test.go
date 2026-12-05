@@ -526,7 +526,7 @@ func TestRemoteCommands(t *testing.T) {
 		}
 	}()
 	command := NewRemoteCommand()
-	for name, want := range map[string]string{"get": "read", "create": "write", "delete": "destructive"} {
+	for name, want := range map[string]string{"get": "read", "create": "write", "serve": cli.AccessNone, "delete": "destructive"} {
 		leaf, _, err := command.Find([]string{name})
 		if err != nil || cli.Access(leaf) != want {
 			t.Fatalf("remote %s access = %q, want %q (%v)", name, cli.Access(leaf), want, err)
@@ -830,6 +830,24 @@ func TestPostRaycastAndLaunchers(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(bundle, "Contents", "Resources", "slyb.icns")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSkillTree(t *testing.T) {
+	var out strings.Builder
+	command := cli.SkillTreeCommand("slyb", slybrowser.SkillTree)
+	command.SetArgs([]string{"get"})
+	command.SetOut(&out)
+	command.SetErr(io.Discard)
+	if err := command.Execute(); err != nil || out.String() != slybrowser.Skill {
+		t.Fatalf("skill get printed %d bytes, want the bundled SKILL.md (%v)", out.Len(), err)
+	}
+	command = cli.SkillTreeCommand("slyb", slybrowser.SkillTree)
+	command.SetArgs([]string{"get", "missing.md"})
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	if cli.ExitCode(command.Execute()) != cli.ExitRejected {
+		t.Fatal("skill get of a missing file is not rejected")
 	}
 }
 

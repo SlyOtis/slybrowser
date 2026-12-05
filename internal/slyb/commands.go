@@ -392,10 +392,11 @@ func NewRemoteCommand() *cobra.Command {
 			return run(cmd, "remote.create", nil)
 		},
 	}, &cobra.Command{
-		Use:     "serve",
-		Short:   "Serve the remote agent to several automation clients at once on 127.0.0.1, each its own websocket, sharing the one session Zen allows",
-		Example: "slyb remote serve --port 9223",
-		Args:    cobra.NoArgs,
+		Use:         "serve",
+		Short:       "Serve the remote agent to several automation clients at once on 127.0.0.1, each its own websocket, sharing the one session Zen allows",
+		Example:     "slyb remote serve --port 9223",
+		Args:        cobra.NoArgs,
+		Annotations: map[string]string{cli.AnnotationMCP: cli.AccessNone},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(cmd.ErrOrStderr(), "serving ws://127.0.0.1:%d/session to many clients, upstream %s\n", servePort, remoteUpstream)
 			return NewRemoteProxy(remoteUpstream).Serve(cmd.Context(), servePort)

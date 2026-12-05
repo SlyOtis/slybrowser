@@ -16,6 +16,9 @@ func main() {
 		Short:   "Control the slybrowser build of Zen: tabs, folders, spaces, sidebar, history and Claude sorting",
 		Version: slyb.GetVersion(),
 		Args:    cobra.NoArgs,
+		Annotations: map[string]string{
+			cli.AnnotationMCPInstructions: "The slyb tools drive Slyb, the user's own Zen browser, on this Mac over its local socket: tabs, groups, spaces, history and sorting. Tab ids reset when Slyb restarts, so read them with tab_get first. A tool that changes or deletes needs the user's confirmation first.",
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, err := fmt.Fprint(cmd.OutOrStdout(), slybrowser.Skill)
 			return err
@@ -64,12 +67,13 @@ func main() {
 		slyb.NewBrowserCommand(slybrowser.Assets),
 		slyb.NewInstallCommand(slybrowser.Browser, slybrowser.Assets),
 	)
-	root.AddCommand(cli.SkillCommand("slyb", slybrowser.Skill))
+	root.AddCommand(cli.SkillTreeCommand("slyb", slybrowser.SkillTree))
 	root.AddCommand(cli.PluginCommand(cli.Plugin{
 		Name:        "slyb",
 		Owner:       "Slytech",
 		Description: "Control the slybrowser build of Zen from Claude: tabs, folders, spaces, sidebar, history and Claude sorting",
 		Skill:       slybrowser.Skill,
+		Tree:        slybrowser.SkillTree,
 		Version:     slyb.GetVersion,
 		Hosts:       []cli.Host{cli.Claude, cli.Codex, cli.Gemini, cli.OpenCode, cli.Desktop, cli.ChatGPT, cli.Antigravity},
 	}))
