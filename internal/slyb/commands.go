@@ -19,6 +19,7 @@ var flagJSON bool
 
 func AddFlags(root *cobra.Command) {
 	root.PersistentFlags().BoolVar(&flagJSON, "json", false, "Print json on a terminal")
+	_ = root.PersistentFlags().SetAnnotation("json", cli.AnnotationMCP, []string{cli.AccessNone})
 }
 
 func printRaw(cmd *cobra.Command, payload json.RawMessage) error {

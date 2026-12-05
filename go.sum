@@ -44,6 +44,8 @@ github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e h1:fD57ERR4JtEqsWb
 github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e/go.mod h1:zD1mROLANZcx1PVRCS0qkT7pwLkGfwJo4zjcN/Tysno=
 github.com/nimling/nimbody v1.34.0 h1:Zh7QHJmf0pmBDtPaXwcBdyJh5WSqn7HThJNsGvYpNBc=
 github.com/nimling/nimbody v1.34.0/go.mod h1:/hirs6hFOUjViqR81oXByKY3nCFkT+6AzmmNqmHjZ4g=
+github.com/nimling/nimbody v1.35.0 h1:CbQu3X1aUCB4lYY2jUPUSDbFIm8WrHAgIh9thnRtDQI=
+github.com/nimling/nimbody v1.35.0/go.mod h1:/hirs6hFOUjViqR81oXByKY3nCFkT+6AzmmNqmHjZ4g=
 github.com/nimling/nimcal v1.1.1 h1:4AB0dx0rOXqBD4IU4aNTbOv5D2g7YDhAoiEnEY+UgtY=
 github.com/nimling/nimcal v1.1.1/go.mod h1:BJwkZ5rvtvp77i5B8tWvADFTeoPilmIrDBVB7WUd814=
 github.com/nimling/nimflow v0.0.9 h1:VDzVJkmhGg3QPDEsU6KpFbVO3/rcOgYxcgseFR8Iq4w=

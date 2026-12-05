@@ -6,7 +6,7 @@ require (
 	github.com/d5/tengo/v2 v2.17.0
 	github.com/go-faster/city v1.0.1
 	github.com/google/uuid v1.6.0
-	github.com/nimling/nimbody v1.34.0
+	github.com/nimling/nimbody v1.35.0
 	github.com/nimling/nimflow v0.0.9
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/net v0.57.0
