@@ -31,6 +31,8 @@ const humanCache = new Map();
 const looseOrder = new Map();
 const groupOrder = new Map();
 const attentionSpace = "Attention";
+const macPasskeysPref = "security.webauthn.enable_macos_passkeys";
+const passkeyApps = ["Zen", "Firefox", "Brave Browser", "Google Chrome"];
 const searchEngines = ["https://www.google.com/search?%", "https://duckduckgo.com/?%", "https://www.bing.com/search?%", "https://search.brave.com/search?%"];
 
 export function attachWindows() {
@@ -38,6 +40,8 @@ export function attachWindows() {
     attach(win);
   }
   Services.obs.addObserver(subject => attach(subject), "browser-delayed-startup-finished");
+  Services.prefs.getDefaultBranch("").setBoolPref(macPasskeysPref, false);
+  Services.obs.addObserver((subject, topic, data) => postPasskeyHandoff(data).catch(logError), "webauthn-prompt");
   lazy.setInterval(() => userAway() || postEvent("interval", {}), 60000);
   lazy.setInterval(() => restTick().catch(logError), 60000);
   Services.obs.addObserver((subject, topic, data) => {
@@ -2562,6 +2566,40 @@ async function placeExternal(win, first, url) {
       board.scrollTo({ top: board.scrollTop + offset - board.clientHeight / 2, behavior: "smooth" });
     }
   }, 600);
+}
+
+async function postPasskeyHandoff(data) {
+  const request = JSON.parse(data);
+  if (request.prompt?.type !== "presence") {
+    return;
+  }
+  const context = BrowsingContext.get(request.browsingContextId);
+  const browser = context?.top?.embedderElement;
+  const win = context?.topChromeWindow;
+  if (!browser || !win?.PopupNotifications) {
+    return;
+  }
+  Cc["@mozilla.org/webauthn/service;1"].getService(Ci.nsIWebAuthnService).cancel(request.tid);
+  const url = browser.currentURI.spec;
+  const current = Services.dirsvc.get("ProfD", Ci.nsIFile).path;
+  const zenProfile = [...Cc["@mozilla.org/toolkit/profile-service;1"].getService(Ci.nsIToolkitProfileService).profiles].find(profile => profile.rootDir.path !== current)?.rootDir.path;
+  const actions = [];
+  for (const app of passkeyApps) {
+    if ((app !== "Zen" || zenProfile) && (await IOUtils.exists(`/Applications/${app}.app`))) {
+      const args = app === "Zen" ? ["-n", "-a", app, "--args", "-no-remote", "-profile", zenProfile, url] : ["-a", app, url];
+      actions.push({ label: `Open in ${app.replace(/ Browser$/, "")}`, accessKey: app[0], callback: () => putPasskeyPage(args).catch(logError) });
+    }
+  }
+  if (!actions.length) {
+    return;
+  }
+  const [main, ...rest] = actions;
+  win.PopupNotifications.show(browser, "slyb-passkey", `${request.origin} asks for a passkey. Open the page in a browser that can use one.`, "webauthn-notification-icon", main, rest, { persistent: true });
+}
+
+async function putPasskeyPage(args) {
+  const proc = await lazy.Subprocess.call({ command: "/usr/bin/open", arguments: args, stderr: "pipe" });
+  await proc.wait();
 }
 
 function routeExternal(win) {
