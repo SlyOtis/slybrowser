@@ -3959,7 +3959,12 @@ function landingGroup(win) {
   if (win._slyLand === "") {
     return null;
   }
-  return win._slyLand ? State.groups.find(group => group.id === win._slyLand) ?? null : groupOfTab(win.gBrowser.selectedTab);
+  if (win._slyLand) {
+    return State.groups.find(group => group.id === win._slyLand) ?? null;
+  }
+  const tab = win.gBrowser.selectedTab;
+  const group = groupOfTab(tab);
+  return group?.space === tab.getAttribute("zen-workspace-id") ? group : null;
 }
 
 function landingTab(win, closed) {
