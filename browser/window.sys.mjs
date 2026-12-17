@@ -324,6 +324,15 @@ function attach(win) {
     }
   };
   welcome.addEventListener("command", openWelcome);
+  doc.getElementById("cmd_newNavigatorTabNoEvent")?.addEventListener("command", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (win.gURLBar.hasAttribute("zen-newtab")) {
+      win.gURLBar._zenHandleUrlbarClose?.();
+    } else {
+      win.gZenUIManager.handleNewTab(false, false, "tab", true);
+    }
+  });
   const leaveEmpty = () =>
     win.setTimeout(() => {
       if (!win.gBrowser.selectedTab?.hasAttribute("zen-empty-tab")) {

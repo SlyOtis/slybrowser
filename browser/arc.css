@@ -1006,10 +1006,33 @@ html|input.sly-space-name {
   --panel-padding: 16px;
   --panel-border-radius: 16px;
   min-width: 340px;
+  margin: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+}
+
+.sly-dialog::part(content) {
+  margin: 0 !important;
+  border: 1px solid rgb(255 255 255 / 0.14) !important;
+  border-radius: 16px !important;
+  background: rgb(34 30 38 / 0.97) !important;
 }
 
 .sly-dialog > * {
   max-width: 340px;
+}
+
+.sly-dialog .sly-icon-footer {
+  gap: 0.6em;
+  margin: 0.4em 4px 0;
+}
+
+.sly-dialog .sly-icon-button {
+  min-width: 0;
+  min-height: 2.5em;
+  margin: 0;
+  padding: 0.5em 1em;
+  font-weight: 600;
 }
 
 .sly-search {
