@@ -3957,7 +3957,7 @@ function landingTab(win, closed) {
   const workspace = win.document.getElementById(closed.getAttribute("zen-workspace-id"));
   const group = landingGroup(win);
   const rows = scope => [...(workspace?.querySelectorAll(`${scope} .sly-card-tab`) ?? [])].map(row => row._slyTab).filter(tab => tab && tab !== closed && tab.isConnected && !tab.closing);
-  const loaded = tab => tab !== closed && !tab.closing && !tab.hasAttribute("pending");
+  const loaded = tab => tab !== closed && !tab.closing && !tab.hasAttribute("pending") && tab.getAttribute("zen-workspace-id") === closed.getAttribute("zen-workspace-id");
   const member = group ? rows(`:scope > .sly-cards .sly-card[data-key="group:${group.id}"]`).find(loaded) ?? realTabs(win).find(tab => loaded(tab) && groupOfTab(tab)?.id === group.id) : null;
   return member ?? rows(":scope > .sly-open")[0] ?? null;
 }
